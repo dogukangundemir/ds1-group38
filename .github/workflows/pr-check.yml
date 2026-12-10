@@ -1,0 +1,24 @@
+name: pr-check
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  pr-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Source branch is not main
+        run: |
+          if [ "${{ github.head_ref }}" = "main" ]; then
+            echo "Pull requests must come from a feature branch, not from main."
+            exit 1
+          fi
+      - name: Description is filled in
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$(printf '%s' "$BODY" | sed '/<!--.*-->/d' | tr -d '[:space:]' | wc -c)" -lt 40 ]; then
+            echo "Please fill in the pull request template."
+            exit 1
+          fi
