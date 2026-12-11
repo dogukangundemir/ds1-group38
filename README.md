@@ -2,7 +2,7 @@
 
 Group 38 project for **Distributed Systems I** (University of Stuttgart, WS 2026/27).
 
-BidNet is a distributed online auction written in Python with plain sockets. Sellers list items with a start price and a deadline, and bidders place bids from their own machines. Every bidder must see the same current highest bid, and the winner must be the same for everybody, even if two bids arrive at the same time or a machine crashes during the auction.
+BidNet is a distributed online auction written in Python with plain sockets. Sellers create auctions with a start price and duration, and bidders place bids from their own machines. Every participant sees the same highest bid and the same winner, even when bids arrive concurrently or a server crashes mid-auction.
 
 ## Team
 
@@ -15,45 +15,47 @@ BidNet is a distributed online auction written in Python with plain sockets. Sel
 
 ## Architecture
 
-Client-server model with a replicated server group: one **leader** (the auctioneer) and several **backups**.
+Client-server model with a replicated server group: one **leader** (auctioneer and sequencer) and **backups** holding a full copy of the auction state.
 
-- **Clients** (bidders and sellers) run a console or simple GUI. They talk only to the current leader over TCP, never to each other.
-- **Servers** all run the same code. The leader accepts bids, orders them and closes auctions at the deadline. Backups hold a full replica of the auction state (items, bids, deadlines). Any server can become leader.
-- **Communication:** TCP for bids, updates and replication; UDP broadcast for discovery and heartbeats.
-- **Failure model:** crash-stop of clients and servers; asynchronous network with message delay and loss.
-- **Size:** 3–5 servers and several clients. The leader is a bottleneck and needs an election after a crash, which is acceptable at this size.
+- **Clients** (bidders and sellers) run a console or simple GUI and talk only to the current leader over TCP.
+- **Servers** all run the same code and scale dynamically to any number of nodes (tested with 3–5 servers in the LAN demo). Any server can become leader.
+- **Concurrency & framing:** Each node uses Python `threading` (dedicated threads for client TCP handling, discovery, heartbeats, replication/election, and auction timers) with locks protecting shared state. Messages use JSON with `type` and `sender_id` fields (length-prefixed over TCP).
+- **Communication:** TCP for client operations, Bully elections, group updates, and state transfer; UDP for broadcast discovery, periodic `LEADER_CHANGED` broadcasts, heartbeats, and leader-to-backup replication.
+- **System & failure model:** Partially synchronous network (bounded delays during normal operation; timeouts detect failures). Tolerates **crash faults** (leader, backup, client) and **omission faults** (dropped or delayed UDP messages). Byzantine faults are out of scope.
 
 ![BidNet system architecture](docs/architecture.png)
 
-**Bid flow:** client → leader (validate, assign sequence number) → backups (store, ACK) → leader → client.
+**Operation flow:** client → leader (validate, assign `seq`) → backups over UDP (hold-back queue, store, `ACK`) → leader (after majority `ACK`) → `UPDATE` / `AUCTION_CLOSED` over TCP to connected clients.
 
 ## Components
 
 | Part | Approach | Owner |
 |---|---|---|
-| Dynamic discovery | UDP broadcast `HELLO(role, id, ip, port)`, unicast `WELCOME` with server list, leader and last sequence number; state transfer for new servers; `JOIN` / `LEAVE`; periodic announcements | TBD |
-| Voting (leader election) | Bully algorithm on unique server IDs: `ELECTION` / `ANSWER` / `COORDINATOR`; new leader syncs the log and sends `LEADER_CHANGED` (Chang-Roberts ring as an option) | TBD |
-| Fault tolerance | Heartbeats every 1 s, failure suspected after 4 s; election on leader crash; clients reconnect via discovery and resend unacknowledged bids; a bid is confirmed only after a majority of backups stored it | TBD |
-| Reliable ordered multicast | Sequencer-based total order with the leader as sequencer: `DATA(seq, bid)`, hold-back queue, `NACK` for gaps, `ACK`; duplicates dropped by `(client_id, bid_id)` | TBD |
-| Auction logic and client | Items, bids, deadlines, bid validation, console/GUI client | TBD |
+| Dynamic discovery | UDP broadcast `HELLO(role, id, ip, port)` (self-broadcasts ignored), unicast `WELCOME` with group view, view version, leader, epoch, and `last_seq`; new servers run `STATE_SYNC` before joining (`JOIN`); periodic leader `LEADER_CHANGED` UDP broadcasts let clients reconnect and catch concurrent startups; `LEAVE` on exit | TBD |
+| Voting (leader election) | Bully algorithm over TCP using auto-generated UUIDs; increments an `epoch` so stale leaders step down; a joining higher-ID server finishes `STATE_SYNC` before taking over; new leader reconciles missing log entries, restarts local monotonic auction timers, and broadcasts `LEADER_CHANGED` over UDP | TBD |
+| Fault tolerance | Tolerates crash faults (leader, backup, client) and omission faults; star UDP heartbeats (`Leader ↔ Backups`) carry `(id, epoch, last_seq)` every 1 s (4 s timeout: leader removes crashed backups and updates `view_ver` via `LEAVE`; backups trigger Bully election on leader timeout); majority commit is `floor(N/2) + 1` of active servers (including leader); clients reconnect via `LEADER_CHANGED`/discovery, fetch a snapshot, and retry unacknowledged requests | TBD |
+| Reliable ordered multicast | Sequencer-based total order over UDP (leader as sequencer); replicates `CREATE_AUCTION`, `PLACE_BID`, and `CLOSE_AUCTION` as `DATA(epoch, seq, op)`; hold-back queue + `NACK` retransmission (also triggered by leader heartbeat `last_seq`); leader retries unacknowledged `DATA` on timeout and treats backup heartbeat `last_seq` as cumulative `ACK`; duplicates dropped by `(client_id, req_id)` | TBD |
+| Auction logic and client | Items, bids, local monotonic duration timers, explicit replicated `CLOSE_AUCTION` (avoids clock skew), console/GUI client | TBD |
 
-Details for each part are in the [preliminary project form](docs/preliminary-project-form.pdf).
+Details are in the [updated project form](docs/updated-project-form.pdf) (see also the [preliminary project form](docs/preliminary-project-form.pdf)).
 
 ## Messages
 
 | Message | Transport | Purpose |
 |---|---|---|
-| `HELLO` / `WELCOME` | UDP broadcast / unicast | Discovery of servers and the leader |
-| `JOIN` / `LEAVE` | TBD | Group membership |
-| `HEARTBEAT` | UDP | Failure detection |
-| `ELECTION` / `ANSWER` / `COORDINATOR` | UDP | Bully election |
-| `LEADER_CHANGED` | TBD | Tell clients about the new leader |
-| `BID` / `UPDATE` | TCP | Client ↔ leader |
-| `DATA(seq)` / `ACK` / `NACK` | TCP | Ordered replication leader ↔ backups |
+| `HELLO` / `WELCOME` | UDP broadcast / unicast | Discover group view, current leader, epoch, and `last_seq` |
+| `STATE_SYNC` | TCP | Transfer full auction state (including remaining auction durations) and log to a joining/lagging server |
+| `JOIN` / `LEAVE` | TCP | Update the leader-maintained server group view (`view_ver`) |
+| `HEARTBEAT` | UDP (`Leader ↔ Backups`) | Failure detection, tail-loss check, and cumulative `ACK` via `last_seq` |
+| `ELECTION` / `ANSWER` / `COORDINATOR` | TCP | Bully leader election between servers |
+| `LEADER_CHANGED` | UDP broadcast (on election & periodically) | Notify clients of the active leader and detect concurrent initial leaders |
+| `CREATE_AUCTION` / `PLACE_BID` / `SNAPSHOT` | TCP | Client → leader requests |
+| `UPDATE` / `AUCTION_CLOSED` | TCP | Leader → clients live updates after majority commit |
+| `DATA(epoch, seq, op)` / `ACK` / `NACK` | UDP | Reliable totally ordered replication leader ↔ backups |
 
 ## Demo
 
-At least two physical machines on a network that allows broadcast (not eduroam). The leader is killed during an active auction, and the auction continues with the same bids and the same winner.
+Run on at least two physical machines on a network that allows broadcast (not eduroam). Demonstrate dynamic node join, simulated UDP drop/reordering recovery via hold-back queue and `NACK`, and killing the leader mid-auction while bidding continues to the same winner.
 
 ## How we work
 
