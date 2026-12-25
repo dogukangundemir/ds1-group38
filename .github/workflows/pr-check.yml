@@ -16,8 +16,10 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - name: Source branch is not main
+        env:
+          HEAD_REF: ${{ github.head_ref }}
         run: |
-          if [ "${{ github.head_ref }}" = "main" ]; then
+          if [ "$HEAD_REF" = "main" ]; then
             echo "Pull requests must come from a feature branch, not from main."
             exit 1
           fi

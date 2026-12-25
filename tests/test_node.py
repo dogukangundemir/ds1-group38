@@ -19,7 +19,12 @@ class NodeTest(unittest.TestCase):
         return node
 
     def collect(self, node, message_type):
-        node.on(message_type, lambda message, sender: node.received.put(message))
+        def handler(message, sender):
+            # Other nodes in the same network may be running at the same time.
+            if message["sender_id"] in (self.a.id, self.b.id):
+                node.received.put(message)
+
+        node.on(message_type, handler)
 
     def test_udp_message_arrives(self):
         self.collect(self.b, messages.HEARTBEAT)
