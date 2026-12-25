@@ -74,12 +74,14 @@ class MulticastTest(unittest.TestCase):
         leader, backup = self.nodes
         nacks = []
         leader.on(messages.NACK, lambda message, sender: nacks.append(message["missing"]))
-        for seq in (3, 2):
-            leader.send_udp(
-                backup.address,
-                leader.message(messages.DATA, election_no=1, seq=seq, op={"n": seq}),
-            )
+        leader.send_udp(
+            backup.address, leader.message(messages.DATA, election_no=1, seq=3, op={"n": 3})
+        )
         self.assertTrue(wait_until(lambda: nacks))
+        leader.send_udp(
+            backup.address, leader.message(messages.DATA, election_no=1, seq=2, op={"n": 2})
+        )
+        self.assertTrue(wait_until(lambda: 2 in self.parts[1]._hold_back))
         self.assertEqual(nacks[0], [1, 2])
         self.assertEqual(self.delivered[1], [])
         leader.send_udp(
@@ -154,6 +156,41 @@ class MulticastTest(unittest.TestCase):
         self.assertEqual(self.parts[1].publish(op), 1)  # client retries
         self.assertEqual(self.parts[1].publish({"client_id": "c1", "req_id": 2}), 2)
         self.assert_all_delivered(2, self.delivered[1:])
+
+    def test_new_leader_confirms_a_retry_only_with_a_majority(self):
+        self.start_group(3)
+        op = {"client_id": "c1", "req_id": 1}
+        self.nodes[2].stop()
+        self.parts[0].publish(op)
+        self.assert_all_delivered(1, self.delivered[:2])
+        self.nodes[0].stop()
+        with self.nodes[1].lock:
+            self.nodes[1].election_no = 2
+            self.nodes[1].leader_id = self.nodes[1].id
+        with self.assertRaises(TimeoutError):
+            self.parts[1].publish(op, timeout=1.0)
+
+    def test_too_large_operation_does_not_block_the_next_one(self):
+        self.start_group(2)
+        with self.assertRaises(ValueError):
+            self.parts[0].publish({"text": "x" * 10_000})
+        self.assertEqual(self.parts[0].publish({"bid": 1}), 1)
+        self.assert_all_delivered(1)
+
+    def test_different_operation_with_the_same_number_is_not_confirmed(self):
+        self.start_group(2)
+        acks = []
+        self.nodes[0].on(messages.ACK, lambda message, sender: acks.append(message))
+        self.parts[1].add_entries(1, [{"bid": "old"}])
+        with self.assertLogs("bidnet.multicast", "ERROR"):
+            with self.assertRaises(TimeoutError):
+                self.parts[0].publish({"bid": "new"}, timeout=1.0)
+        self.assertEqual(acks, [])
+
+    def test_copied_entries_must_not_leave_a_gap(self):
+        self.start_group(2)
+        with self.assertRaises(ValueError):
+            self.parts[1].add_entries(3, [{"bid": 1}])
 
     def test_new_server_catches_up_with_copied_entries(self):
         self.start_group(2)
