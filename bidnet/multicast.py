@@ -10,7 +10,11 @@ majority of the servers has stored it.
     multicast.publish(op)                          # only on the leader
 
 `deliver` is called in the same order on every server. It runs while the node lock
-is held, so it has to be short and must not call `publish`.
+is held, so it has to be short and must not call `publish` or wait for the network.
+
+A new leader first copies missing operations from the other servers with
+`entries_after` and `add_entries`, and only then sets `leader_id` to itself.
+Otherwise two servers could store different operations under the same `seq`.
 """
 
 import logging
@@ -18,7 +22,7 @@ import random
 import threading
 import time
 
-from bidnet import messages
+from bidnet import config, messages
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +52,7 @@ class ReliableMulticast:
         self._election_no = node.election_no
         self._hold_back = {}  # seq -> op
         self._acked = {}  # backup id -> last seq it has stored
+        self._committed = 0  # last seq a majority has confirmed to this leader
         self._sent_at = {}  # seq -> time of the last multicast
         self._last_nack = (0, 0.0)  # (first missing seq, time)
 
@@ -72,7 +77,8 @@ class ReliableMulticast:
         An operation with a `client_id` and `req_id` that is already stored is not
         added again, so clients can safely retry. Raises NotLeaderError on a backup
         and TimeoutError if there is no majority in time; the operation may still be
-        committed later in that case.
+        committed later in that case. Raises ValueError if it does not fit into one
+        UDP message.
         """
         with self._changed:
             self._check_election()
@@ -81,13 +87,14 @@ class ReliableMulticast:
             election_no = self.node.election_no
             seq = self._requests.get(self._request_key(op))
             if seq is None:
+                self._check_size(op)
                 seq = self._store(op)
                 self._sent_at[seq] = time.monotonic()
-                self.node.multicast(self._data(seq))
+                self.node.multicast(self._data(seq, op))
                 self._commit()
 
             deadline = time.monotonic() + timeout
-            while self._delivered < seq:
+            while self._committed < seq:
                 if self.node.election_no != election_no or not self.node.is_leader:
                     raise NotLeaderError()
                 remaining = deadline - time.monotonic()
@@ -102,11 +109,19 @@ class ReliableMulticast:
             return self._log[seq:]
 
     def add_entries(self, first_seq, ops):
-        """Store operations copied from another server, starting at `first_seq`."""
+        """Store and deliver operations copied from another server.
+
+        `first_seq` is the number of the first one. Raises ValueError if operations
+        before it are missing. A new server starts with an empty state and gets all
+        operations from 1, so it needs no separate copy of the auctions.
+        """
         with self._changed:
+            if first_seq > self.node.last_seq + 1:
+                raise ValueError(f"operations before {first_seq} are missing")
             for seq, op in enumerate(ops, start=first_seq):
                 if seq == self.node.last_seq + 1:
                     self._store(op)
+            self._store_held_back()
             self._deliver_until(self.node.last_seq)
 
     # Backup
@@ -121,12 +136,20 @@ class ReliableMulticast:
             seq = message["seq"]
             if seq > self.node.last_seq:
                 self._hold_back[seq] = message["op"]
-            while self.node.last_seq + 1 in self._hold_back:
-                self._store(self._hold_back.pop(self.node.last_seq + 1))
+            elif self._log[seq - 1] != message["op"]:
+                log.error("operation %s differs from the one of the leader", seq)
+                return  # do not confirm it
+            self._store_held_back()
             self._deliver_until(self.node.last_seq)
             self._send_ack(message["sender_id"])
             if self._hold_back:
                 self._send_nack(message["sender_id"], max(self._hold_back))
+
+    def _store_held_back(self):
+        while self.node.last_seq + 1 in self._hold_back:
+            self._store(self._hold_back.pop(self.node.last_seq + 1))
+        for seq in [seq for seq in self._hold_back if seq <= self.node.last_seq]:
+            del self._hold_back[seq]
 
     def _on_heartbeat(self, message, sender):
         with self._changed:
@@ -186,17 +209,21 @@ class ReliableMulticast:
         majority = len(stored) // 2 + 1
         if len(stored) >= majority:
             committed = sorted(stored, reverse=True)[majority - 1]
-            self._deliver_until(min(committed, self.node.last_seq))
+            self._committed = max(self._committed, min(committed, self.node.last_seq))
+            self._deliver_until(self._committed)
 
     def _retry_loop(self):
         while True:
             with self._changed:
                 if self._stopped:
                     return
-                self._check_election()
-                if self.node.is_leader:
-                    self._commit()  # a crashed backup may have left the group
-                    self._resend_unacknowledged()
+                try:
+                    self._check_election()
+                    if self.node.is_leader:
+                        self._commit()  # a crashed backup may have left the group
+                        self._resend_unacknowledged()
+                except Exception:  # keep retrying
+                    log.exception("retry failed")
             time.sleep(RETRY_INTERVAL)
 
     def _resend_unacknowledged(self):
@@ -218,6 +245,7 @@ class ReliableMulticast:
             self._election_no = self.node.election_no
             self._hold_back.clear()
             self._acked.clear()
+            self._committed = 0
             self._sent_at.clear()
             self._last_nack = (0, 0.0)
             self._changed.notify_all()
@@ -245,18 +273,20 @@ class ReliableMulticast:
             return None
         return (op["client_id"], op["req_id"])
 
-    def _data(self, seq):
+    def _check_size(self, op):
+        data = messages.encode(self._data(self.node.last_seq + 1, op))
+        if len(data) > config.MAX_DATA_SIZE:
+            raise ValueError("operation is too large")
+
+    def _data(self, seq, op):
         return self.node.message(
-            messages.DATA,
-            election_no=self.node.election_no,
-            seq=seq,
-            op=self._log[seq - 1],
+            messages.DATA, election_no=self.node.election_no, seq=seq, op=op
         )
 
     def _send_data(self, backup_id, seq):
         address = self.node.members.get(backup_id)
         if address is not None:
-            self.node.send_udp(address, self._data(seq))
+            self.node.send_udp(address, self._data(seq, self._log[seq - 1]))
 
     def _send(self, server_id, message_type, **fields):
         address = self.node.members.get(server_id)

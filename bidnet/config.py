@@ -16,4 +16,5 @@ TCP_TIMEOUT = 2.0
 
 # Bytes
 MAX_UDP_SIZE = 65507
+MAX_DATA_SIZE = 8192  # macOS sends at most 9216 bytes per UDP message
 MAX_TCP_SIZE = 16 * 1024 * 1024
