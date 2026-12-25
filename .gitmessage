@@ -1,0 +1,9 @@
+
+# <type>(<component>): <what changed>
+# Example: fix(election): handle leader timeout
+#
+# type:       add, fix, update, remove, test, docs
+# component:  shared, discovery, election, multicast, auction, client, ci, repo
+#
+# Max. 72 characters, lower case, no full stop. One commit per change.
+# Lines starting with # are ignored.
