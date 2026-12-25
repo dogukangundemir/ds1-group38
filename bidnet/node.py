@@ -93,7 +93,7 @@ class Node:
         try:
             connection.send(message)
             return True
-        except OSError:
+        except (OSError, ValueError):
             return False
         finally:
             connection.close()
@@ -164,6 +164,7 @@ class Node:
                     log.exception("TCP socket failed")
                 return
             sock.settimeout(None)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             self._run(self._receive_tcp, network.Connection(sock))
 
     def _receive_tcp(self, connection):
