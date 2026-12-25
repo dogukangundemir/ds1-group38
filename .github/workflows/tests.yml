@@ -21,6 +21,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Check syntax
-        run: python -m compileall -q bidnet tests
+        run: python -m compileall -q .
       - name: Run tests
         run: python -m unittest -v

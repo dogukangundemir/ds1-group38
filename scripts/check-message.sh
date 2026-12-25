@@ -4,6 +4,10 @@
 types="add|fix|update|remove|test|docs"
 components="shared|discovery|election|multicast|auction|client|ci|repo"
 
+case "$1" in
+  "Revert "*) exit 0 ;; # written by git and GitHub
+esac
+
 if printf '%s\n' "$1" | grep -Eq "^($types)\(($components)\): [^ ].*[^. ]$" &&
   [ "$(printf '%s' "$1" | wc -m)" -le 72 ]; then
   exit 0
