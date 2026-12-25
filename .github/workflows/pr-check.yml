@@ -2,12 +2,19 @@ name: pr-check
 
 on:
   pull_request:
-    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
 
 jobs:
   pr-check:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
       - name: Source branch is not main
         run: |
           if [ "${{ github.head_ref }}" = "main" ]; then
@@ -22,3 +29,17 @@ jobs:
             echo "Please fill in the pull request template."
             exit 1
           fi
+      - name: Title has the right format
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: sh scripts/check-message.sh "$TITLE"
+      - name: Commit messages have the right format
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          failed=0
+          git log --no-merges --format=%s "$BASE..HEAD" > /tmp/subjects
+          while IFS= read -r subject; do
+            sh scripts/check-message.sh "$subject" || failed=1
+          done < /tmp/subjects
+          exit $failed

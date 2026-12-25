@@ -24,7 +24,7 @@ The hooks stop you from committing or pushing on `main` by accident.
 python -m unittest
 ```
 
-GitHub runs the same tests for every pull request.
+GitHub runs the same tests for every pull request. It also checks the format of the title and the commit messages.
 
 ## Typical flow
 
