@@ -78,14 +78,15 @@ class AuctionClient:
         message = self.node.message(message_type, req_id=req_id, name=self.name, **fields)
         deadline = time.monotonic() + REQUEST_TIMEOUT
         try:
-            while True:
+            while time.monotonic() < deadline:
                 connection = self._wait_for_connection(deadline)
                 if connection is None:
-                    return {"ok": False, "error": "no answer, the request may still count"}
+                    break
                 answer = self._send(connection, message)
                 if answer is not None and not answer.get("retry"):
                     return answer
                 time.sleep(RETRY_INTERVAL)
+            return {"ok": False, "error": "no answer, the request may still count"}
         finally:
             with self._lock:
                 self._answers.pop(req_id, None)
