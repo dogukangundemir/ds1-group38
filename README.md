@@ -35,7 +35,7 @@ Client-server model with a replicated server group: one **leader** (auctioneer a
 | Voting (leader election) | Bully algorithm over TCP using auto-generated UUIDs, triggered only on initial startup, concurrent dual-leader conflict, or leader failure (a healthy working leader is never replaced when a higher-ID server joins); each election increments `election_no` so messages from stale leaders or abandoned elections are ignored; new leader reconciles missing log entries, restarts local monotonic auction timers, and broadcasts `LEADER_CHANGED` over UDP | TBD |
 | Fault tolerance | Tolerates crash faults (leader, backup, client) and omission faults; star UDP heartbeats (`Leader ↔ Backups`) carry `(id, election_no, last_seq)` every 1 s (4 s timeout: leader removes crashed backups and updates `view_ver` via `LEAVE`; backups trigger Bully election on leader timeout); majority commit is `floor(N/2) + 1` of active servers (including leader); clients reconnect via `LEADER_CHANGED`/discovery, fetch a snapshot, and retry unacknowledged requests | TBD |
 | Reliable ordered multicast | Sequencer-based total order over UDP IP multicast (`239.x.x.x`, `IP_ADD_MEMBERSHIP`, `IP_MULTICAST_TTL=1`; leader as sequencer); replicates `CREATE_AUCTION`, `PLACE_BID`, and `CLOSE_AUCTION` as `DATA(election_no, seq, op)`; backups hold out-of-order messages in a hold-back queue and send unicast UDP `NACK` for gaps (also triggered by leader heartbeat `last_seq`) and unicast `ACK` on delivery; leader retries unacknowledged `DATA` on timeout and treats backup heartbeat `last_seq` as cumulative `ACK`; duplicates dropped by `(client_id, req_id)` | TBD |
-| Auction logic and client | Items, bids, local monotonic duration timers, explicit replicated `CLOSE_AUCTION` (avoids clock skew), console/GUI client | TBD |
+| Auction logic and client | Items, bids, local monotonic duration timers, explicit replicated `CLOSE_AUCTION` (avoids clock skew), console/GUI client | Hazal Kantar |
 
 Details are in the [updated project form](docs/updated-project-form.pdf) (see also the [preliminary project form](docs/preliminary-project-form.pdf)).
 
@@ -64,6 +64,7 @@ Python 3.10 or newer, no other packages needed.
 | `bidnet/network.py` | UDP sockets and length-prefixed TCP messages |
 | `bidnet/node.py` | `Node`: shared state (`members`, `leader_id`, `election_no`, `last_seq`), send methods and message handlers |
 | `bidnet/multicast.py` | `ReliableMulticast`: leader calls `publish(op)`, every server gets `deliver(seq, op)` in the same order; `entries_after` and `add_entries` copy the log for `STATE_SYNC` and a new leader |
+| `bidnet/auction.py` | `AuctionHouse`: the rules for creating, bidding and closing; `remaining_times` and `set_remaining_times` copy the time left for `STATE_SYNC` |
 
 Each part creates its own file in `bidnet/`, registers its handlers with `node.on(type, handler)` and sends with `node.send_udp`, `node.broadcast`, `node.multicast`, `node.send_tcp` or `node.request`. To test a part alone, create nodes and set `members`, `leader_id` and `election_no` by hand.
 
