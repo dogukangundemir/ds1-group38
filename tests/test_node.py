@@ -1,9 +1,22 @@
 import queue
 import socket
 import unittest
+from unittest import mock
 
-from bidnet import messages
+from bidnet import config, messages, network
 from bidnet.node import Node
+
+
+class LocalIpTest(unittest.TestCase):
+    def test_address_can_be_set_by_hand(self):
+        with mock.patch.object(config, "NODE_IP", "192.168.1.5"):
+            self.assertEqual(network.local_ip(), "192.168.1.5")
+
+    def test_missing_route_is_reported(self):
+        with mock.patch.object(config, "NODE_IP", None):
+            with mock.patch("bidnet.network.socket.socket.connect", side_effect=OSError):
+                with self.assertLogs("bidnet.network", "WARNING"):
+                    self.assertEqual(network.local_ip(), "127.0.0.1")
 
 
 class NodeTest(unittest.TestCase):

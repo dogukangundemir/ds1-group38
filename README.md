@@ -79,6 +79,16 @@ Run the multicast demo (three servers, 30% message loss):
 python -m examples.multicast_demo
 ```
 
+### Network problems
+
+- **macOS:** allow the terminal (or VS Code) under System Settings → Privacy & Security → Local Network, otherwise broadcast and multicast do not work.
+- **No internet or a VPN:** the node may choose the wrong address. Set the address of the machine in the local network with `BIDNET_IP`.
+- **Broadcasts get lost, for example with a VPN:** set the broadcast address of the network with `BIDNET_BROADCAST`.
+
+```bash
+BIDNET_IP=192.168.1.5 BIDNET_BROADCAST=192.168.1.255 python -m unittest
+```
+
 ## Demo
 
 Run on at least two physical machines on a network that allows UDP broadcast and IP multicast (not eduroam). Demonstrate dynamic node join without preempting the active leader, simulated receiver-side UDP packet drop/reordering recovery via hold-back queue and `NACK`, and killing the leader mid-auction while bidding continues to the same winner.

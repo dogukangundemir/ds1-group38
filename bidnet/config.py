@@ -1,8 +1,13 @@
 """Settings used by every part. All nodes must run with the same values."""
 
+import os
+
+# Address of this machine, only needed if the automatic choice is wrong
+NODE_IP = os.environ.get("BIDNET_IP")
+
 # UDP port every node listens on for broadcasts (HELLO, LEADER_CHANGED)
 DISCOVERY_PORT = 50000
-BROADCAST_ADDRESS = "255.255.255.255"
+BROADCAST_ADDRESS = os.environ.get("BIDNET_BROADCAST", "255.255.255.255")
 
 # UDP IP multicast group for DATA messages (leader -> backups)
 MULTICAST_GROUP = "239.38.1.1"
