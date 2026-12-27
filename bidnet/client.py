@@ -35,11 +35,14 @@ class AuctionClient:
 
         self._lock = threading.Condition()
         self._connection = None
+        self._leader_id = None
+        self._election_no = 0
         self._req_ids = itertools.count(1)
         self._answers = {}  # req_id -> queue for the answer
         self._found = queue.Queue()  # leader addresses from WELCOME
         self._stopped = False
         self.node.on(messages.WELCOME, self._on_welcome)
+        self.node.on(messages.LEADER_CHANGED, self._on_leader_changed)
 
     def start(self):
         self.node.start()
@@ -135,6 +138,14 @@ class AuctionClient:
         if leader is not None:
             self._found.put(tuple(leader))
 
+    def _on_leader_changed(self, message, sender):
+        """Sent by the leader. Needed if the old one vanished without closing TCP."""
+        with self._lock:
+            is_newer = message["election_no"] > self._election_no
+            is_other = message["sender_id"] != self._leader_id
+        if is_newer and is_other:
+            self._disconnect()
+
     def _open(self, address, follow=True):
         """Connect to the leader. Returns the connection and the snapshot, or None."""
         try:
@@ -161,6 +172,8 @@ class AuctionClient:
             self._store(auction)
         with self._lock:
             self._connection = connection
+            self._leader_id = snapshot["sender_id"]
+            self._election_no = snapshot["election_no"]
             self._lock.notify_all()
         self.on_event("connected to the leader")
         try:

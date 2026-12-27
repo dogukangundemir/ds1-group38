@@ -90,6 +90,28 @@ class ClientTest(unittest.TestCase):
         client.start()
         self.assertTrue(wait_until(lambda: client.is_connected))
 
+    def test_leader_changed_makes_the_client_reconnect(self):
+        client = self.start_client("ada")
+        new_leader = self.nodes[1]
+
+        def announce(election_no):
+            new_leader.send_udp(client.node.address, new_leader.message(
+                messages.LEADER_CHANGED, election_no=election_no))
+
+        announce(election_no=1)  # not newer, so it is ignored
+        time.sleep(0.2)
+        self.assertEqual(client.events, ["connected to the leader"])
+        # The old leader does not notice that it was replaced.
+        for node in self.nodes[1:]:
+            with node.lock:
+                node.leader_id = new_leader.id
+                node.election_no = 2
+        client.servers = [new_leader.address]
+        announce(election_no=2)
+        self.assertTrue(wait_until(lambda: client.events.count("connected to the leader") == 2))
+        self.assertTrue(client.create("lamp", 10, 60)["ok"])
+        self.assertEqual(new_leader.last_seq, 1)
+
     def test_bidding_continues_after_a_leader_crash(self):
         seller, ada = self.start_client("seller"), self.start_client("ada")
         seller.create("lamp", 10, 60)
