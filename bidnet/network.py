@@ -1,5 +1,6 @@
 """Socket helpers: UDP sockets and length-prefixed JSON messages over TCP."""
 
+import logging
 import socket
 import struct
 import threading
@@ -7,16 +8,21 @@ import threading
 from bidnet import config
 from bidnet.messages import decode, encode
 
+log = logging.getLogger(__name__)
+
 HEADER = struct.Struct("!I")  # message length, 4 bytes
 
 
 def local_ip():
     """IP address of the interface used for the local network."""
+    if config.NODE_IP:
+        return config.NODE_IP
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         try:
             sock.connect(("8.8.8.8", 80))  # only picks a route, sends nothing
             return sock.getsockname()[0]
         except OSError:
+            log.warning("no network route found, set BIDNET_IP to reach other machines")
             return "127.0.0.1"
 
 
