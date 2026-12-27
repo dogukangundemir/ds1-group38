@@ -69,6 +69,12 @@ class AuctionHouseTest(unittest.TestCase):
         self.assert_rejected(bid("ada", 50, auction_id=[1]), "does not exist")
         self.assertEqual(len(self.house.auctions), 1)
 
+    def test_result_of_a_request_is_kept_for_retries(self):
+        self.house.apply(create(req_id=1))
+        self.house.apply({**bid("ada", 5), "req_id": 1})
+        self.assertTrue(self.house.results[("seller", 1)]["ok"])
+        self.assertFalse(self.house.results[("ada", 1)]["ok"])
+
     def test_same_operations_give_the_same_state(self):
         other = AuctionHouse()
         for op in (create(), bid("ada", 10), bid("bob", 10), create("ada"), close()):

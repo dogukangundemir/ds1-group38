@@ -32,6 +32,7 @@ class Auction:
 class AuctionHouse:
     def __init__(self):
         self.auctions = {}  # auction id -> Auction
+        self.results = {}  # (client_id, req_id) -> result, to answer retries
 
     def check(self, op):
         """Reason why an operation is not allowed, or None if it is."""
@@ -49,6 +50,12 @@ class AuctionHouse:
         The rules are checked again here, because another bid may have been
         ordered before this one after the leader checked it.
         """
+        result = self._carry_out(op)
+        if op.get("req_id") is not None:
+            self.results[(op["client_id"], op["req_id"])] = result
+        return result
+
+    def _carry_out(self, op):
         error = self.check(op)
         if error is not None:
             return {"ok": False, "error": error}
