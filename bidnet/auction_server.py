@@ -168,12 +168,11 @@ class AuctionServer:
         with self.node.lock:
             if not self.node.is_leader:
                 return self._not_leader()
-            result = self.house.results.get((op["client_id"], req_id))
-            if result is not None:  # a retry, the first answer got lost
-                return result
-            error = self._check(op)
-            if error is not None:
-                return {"ok": False, "error": error}
+            # A stored request may still be committed, so a retry is not checked again.
+            if not self.multicast.has_request(op["client_id"], req_id):
+                error = self._check(op)
+                if error is not None:
+                    return {"ok": False, "error": error}
         try:
             self.multicast.publish(op, PUBLISH_TIMEOUT)
         except NotLeaderError:
