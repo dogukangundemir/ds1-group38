@@ -1,0 +1,107 @@
+import threading
+import time
+import unittest
+
+from bidnet import messages
+from bidnet.auction_server import AuctionServer
+from bidnet.node import Node
+
+
+def wait_until(condition, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return condition()
+
+
+class AuctionServerTest(unittest.TestCase):
+    def setUp(self):
+        """Three servers with a fixed group view; the first one is the leader."""
+        self.nodes = [Node() for _ in range(3)]
+        self.servers = [AuctionServer(node) for node in self.nodes]
+        for node in self.nodes:
+            node.members = {other.id: other.address for other in self.nodes}
+            self.addCleanup(node.stop)
+        self.set_leader(self.nodes[0], election_no=1)
+        for node, server in zip(self.nodes, self.servers):
+            self.addCleanup(server.stop)
+            node.start()
+            server.start()
+        self.client = Node("client")
+        self.addCleanup(self.client.stop)
+
+    def set_leader(self, leader, election_no):
+        for node in self.nodes:
+            with node.lock:
+                node.leader_id = leader.id
+                node.election_no = election_no
+
+    def ask(self, message_type, req_id, server=0, sender_id=None, **fields):
+        message = self.client.message(message_type, req_id=req_id, name="ada", **fields)
+        message["sender_id"] = sender_id or self.client.id
+        return self.client.request(self.nodes[server].address, message, timeout=8)
+
+    def create(self, req_id=1, duration=60, server=0):
+        fields = {"item": "lamp", "start_price": 10, "duration": duration}
+        return self.ask(messages.CREATE_AUCTION, req_id, server, "seller", **fields)
+
+    def bid(self, req_id, amount, server=0, sender_id=None):
+        fields = {"auction_id": 1, "amount": amount}
+        return self.ask(messages.PLACE_BID, req_id, server, sender_id, **fields)
+
+    def highest_bids(self):
+        return [s.house.auctions[1].highest_bid if s.house.auctions else None
+                for s in self.servers]
+
+    def test_bid_reaches_all_servers(self):
+        self.assertEqual(self.create()["auction_id"], 1)
+        answer = self.bid(7, 20)
+        self.assertEqual((answer["ok"], answer["req_id"]), (True, 7))
+        self.assertTrue(wait_until(lambda: self.highest_bids() == [20, 20, 20]))
+
+    def test_concurrent_bids_give_the_same_winner(self):
+        self.create()
+        threads = [
+            threading.Thread(target=self.bid, args=(1, amount, 0, f"client {amount}"))
+            for amount in range(10, 30)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertTrue(wait_until(lambda: self.highest_bids() == [29, 29, 29]))
+
+    def test_low_bid_is_rejected_without_replicating_it(self):
+        self.create()
+        answer = self.bid(1, 5)
+        self.assertEqual((answer["ok"], answer["error"]), (False, "bid must be at least 10"))
+        self.assertEqual(self.nodes[0].last_seq, 1)
+
+    def test_retry_gets_the_first_answer(self):
+        self.create()
+        self.assertTrue(self.bid(1, 20)["ok"])
+        self.assertTrue(self.bid(1, 20)["ok"])
+        self.assertEqual(self.nodes[0].last_seq, 2)
+
+    def test_retry_at_a_new_leader_counts_once(self):
+        self.create()
+        self.bid(1, 20)
+        self.assertTrue(wait_until(lambda: self.nodes[1].last_seq == 2))
+        self.set_leader(self.nodes[1], election_no=2)
+        self.assertTrue(self.bid(1, 20, server=1)["ok"])
+        self.assertEqual(self.nodes[1].last_seq, 2)
+
+    def test_backup_names_the_leader(self):
+        answer = self.create(server=1)
+        self.assertTrue(answer["retry"])
+        self.assertEqual(tuple(answer["leader"]), self.nodes[0].address)
+
+    def test_invalid_request_gets_an_answer(self):
+        self.assertFalse(self.ask(messages.PLACE_BID, None)["ok"])
+        self.assertFalse(self.ask(messages.PLACE_BID, 1, auction_id={}, amount="x")["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()
