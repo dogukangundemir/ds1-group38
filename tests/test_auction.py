@@ -1,0 +1,80 @@
+import unittest
+
+from bidnet import messages
+from bidnet.auction import AuctionHouse
+
+
+def create(client="seller", **fields):
+    op = {"type": messages.CREATE_AUCTION, "client_id": client, "name": client}
+    return {**op, "item": "lamp", "start_price": 10, "duration": 60, **fields}
+
+
+def bid(client, amount, auction_id=1):
+    op = {"type": messages.PLACE_BID, "client_id": client, "name": client}
+    return {**op, "auction_id": auction_id, "amount": amount}
+
+
+def close(auction_id=1):
+    return {"type": messages.CLOSE_AUCTION, "auction_id": auction_id}
+
+
+class AuctionHouseTest(unittest.TestCase):
+    def setUp(self):
+        self.house = AuctionHouse()
+
+    def assert_rejected(self, op, reason):
+        result = self.house.apply(op)
+        self.assertFalse(result["ok"])
+        self.assertIn(reason, result["error"])
+
+    def test_highest_bid_wins(self):
+        self.assertEqual(self.house.apply(create()), {"ok": True, "auction_id": 1})
+        self.assertTrue(self.house.apply(bid("ada", 10))["ok"])
+        self.assertTrue(self.house.apply(bid("bob", 15))["ok"])
+        self.assertTrue(self.house.apply(close())["ok"])
+        auction = self.house.auctions[1]
+        self.assertEqual((auction.bidder, auction.highest_bid), ("bob", 15))
+        self.assertFalse(auction.is_open)
+
+    def test_auction_without_bids_has_no_winner(self):
+        self.house.apply(create())
+        self.house.apply(close())
+        self.assertIsNone(self.house.auctions[1].bidder)
+
+    def test_low_bids_are_rejected(self):
+        self.house.apply(create())
+        self.assert_rejected(bid("ada", 9), "at least 10")
+        self.house.apply(bid("ada", 20))
+        self.assert_rejected(bid("bob", 20), "higher than 20")
+        self.assertEqual(self.house.auctions[1].bidder, "ada")
+
+    def test_no_bids_after_the_close(self):
+        self.house.apply(create())
+        self.house.apply(close())
+        self.assert_rejected(bid("ada", 50), "closed")
+        self.assert_rejected(close(), "closed")
+
+    def test_seller_cannot_bid(self):
+        self.house.apply(create())
+        self.assert_rejected(bid("seller", 50), "own auction")
+
+    def test_invalid_values_are_rejected(self):
+        for fields in ({"item": " "}, {"item": None}, {"start_price": 0},
+                       {"start_price": "10"}, {"duration": 0}, {"duration": True}):
+            with self.subTest(fields):
+                self.assertFalse(self.house.apply(create(**fields))["ok"])
+        self.house.apply(create())
+        self.assert_rejected(bid("ada", 12.5), "whole number")
+        self.assert_rejected(bid("ada", 50, auction_id=2), "does not exist")
+        self.assert_rejected(bid("ada", 50, auction_id=[1]), "does not exist")
+        self.assertEqual(len(self.house.auctions), 1)
+
+    def test_same_operations_give_the_same_state(self):
+        other = AuctionHouse()
+        for op in (create(), bid("ada", 10), bid("bob", 10), create("ada"), close()):
+            self.assertEqual(self.house.apply(op), other.apply(op))
+        self.assertEqual(self.house.auctions, other.auctions)
+
+
+if __name__ == "__main__":
+    unittest.main()
