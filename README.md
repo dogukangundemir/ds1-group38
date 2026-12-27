@@ -66,6 +66,8 @@ Python 3.10 or newer, no other packages needed.
 | `bidnet/multicast.py` | `ReliableMulticast`: leader calls `publish(op)`, every server gets `deliver(seq, op)` in the same order; `entries_after` and `add_entries` copy the log for `STATE_SYNC` and a new leader |
 | `bidnet/auction.py` | `AuctionHouse`: the rules for creating, bidding and closing; `remaining_times` and `set_remaining_times` copy the time left for `STATE_SYNC` |
 | `bidnet/auction_server.py` | `AuctionServer`: leader answers clients, replicates their requests with `ReliableMulticast`, closes expired auctions and sends live updates |
+| `bidnet/client.py` | `AuctionClient`: finds the leader, reconnects after a leader change and retries requests |
+| `bidnet/console.py` | Console commands for sellers and bidders |
 
 Each part creates its own file in `bidnet/`, registers its handlers with `node.on(type, handler)` and sends with `node.send_udp`, `node.broadcast`, `node.multicast`, `node.send_tcp` or `node.request`. To test a part alone, create nodes and set `members`, `leader_id` and `election_no` by hand.
 
@@ -80,6 +82,21 @@ Run the multicast demo (three servers, 30% message loss):
 ```bash
 python -m examples.multicast_demo
 ```
+
+Run the auction demo (three servers, a leader crash and a winner):
+
+```bash
+python -m examples.auction_demo
+```
+
+To bid yourself, keep the servers running with `--serve` and start one console per person in other terminals, with the address it prints:
+
+```bash
+python -m examples.auction_demo --serve
+python -m bidnet.console ada --server <ip>:<port>
+```
+
+Without `--server`, the console looks for the servers with a broadcast.
 
 ### Network problems
 
