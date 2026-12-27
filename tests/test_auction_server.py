@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from unittest import mock
 
 from bidnet import messages, network
 from bidnet.auction_server import AuctionServer
@@ -112,6 +113,35 @@ class AuctionServerTest(unittest.TestCase):
         self.set_leader(self.nodes[1], election_no=2)
         self.assertTrue(self.bid(1, 20, server=1)["ok"])
         self.assertEqual(self.nodes[1].last_seq, 2)
+
+    def stop_servers(self, *indexes):
+        for index in indexes:
+            self.servers[index].stop()
+            self.nodes[index].stop()
+
+    @mock.patch("bidnet.auction_server.PUBLISH_TIMEOUT", 0.5)
+    def test_new_leader_confirms_a_retry_only_with_a_majority(self):
+        self.create()
+        self.bid(1, 20)
+        self.assertTrue(wait_until(lambda: self.highest_bids()[1] == 20))
+        self.stop_servers(0, 2)
+        self.set_leader(self.nodes[1], election_no=2)
+        answer = self.bid(1, 20, server=1)
+        self.assertEqual((answer["ok"], answer.get("retry")), (False, True))
+
+    @mock.patch("bidnet.auction_server.PUBLISH_TIMEOUT", 0.5)
+    def test_stored_bid_is_not_rejected_after_the_end(self):
+        self.create(duration=2)
+        self.stop_servers(1, 2)
+        self.assertTrue(self.bid(1, 20)["retry"])  # stored, but no majority
+        auction = self.servers[0].house.auctions[1]
+        self.assertTrue(wait_until(lambda: auction.remaining() == 0))
+        self.assertTrue(self.bid(1, 20).get("retry"))
+        with self.nodes[0].lock:  # the crashed backups leave the group
+            self.nodes[0].members = {self.nodes[0].id: self.nodes[0].address}
+        self.assertTrue(self.bid(1, 20)["ok"])
+        self.assertTrue(wait_until(lambda: not auction.is_open))
+        self.assertEqual(auction.highest_bid, 20)
 
     def subscribe(self):
         connection = network.connect(self.nodes[0].address, timeout=5)
