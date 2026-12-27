@@ -65,6 +65,7 @@ Python 3.10 or newer, no other packages needed.
 | `bidnet/node.py` | `Node`: shared state (`members`, `leader_id`, `election_no`, `last_seq`), send methods and message handlers |
 | `bidnet/multicast.py` | `ReliableMulticast`: leader calls `publish(op)`, every server gets `deliver(seq, op)` in the same order; `entries_after` and `add_entries` copy the log for `STATE_SYNC` and a new leader |
 | `bidnet/auction.py` | `AuctionHouse`: the rules for creating, bidding and closing; `remaining_times` and `set_remaining_times` copy the time left for `STATE_SYNC` |
+| `bidnet/auction_server.py` | `AuctionServer`: leader answers clients, replicates their requests with `ReliableMulticast`, closes expired auctions and sends live updates |
 
 Each part creates its own file in `bidnet/`, registers its handlers with `node.on(type, handler)` and sends with `node.send_udp`, `node.broadcast`, `node.multicast`, `node.send_tcp` or `node.request`. To test a part alone, create nodes and set `members`, `leader_id` and `election_no` by hand.
 
