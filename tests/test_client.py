@@ -1,6 +1,7 @@
 import threading
 import time
 import unittest
+from unittest import mock
 
 from bidnet import messages
 from bidnet.auction_server import AuctionServer
@@ -111,6 +112,34 @@ class ClientTest(unittest.TestCase):
         self.assertTrue(wait_until(lambda: client.events.count("connected to the leader") == 2))
         self.assertTrue(client.create("lamp", 10, 60)["ok"])
         self.assertEqual(new_leader.last_seq, 1)
+
+    @mock.patch("bidnet.auction_server.PUBLISH_TIMEOUT", 0.2)
+    @mock.patch("bidnet.client.REQUEST_TIMEOUT", 1.5)
+    def test_request_is_given_up_without_a_majority(self):
+        client = self.start_client("ada")
+        for node, server in zip(self.nodes[1:], self.servers[1:]):
+            server.stop()
+            node.stop()
+        answers = []
+        threading.Thread(
+            target=lambda: answers.append(client.create("lamp", 10, 60)), daemon=True).start()
+        self.assertTrue(wait_until(lambda: answers, timeout=5))
+        self.assertEqual(answers[0]["error"], "no answer, the request may still count")
+        self.assertTrue(client.is_connected)
+
+    @mock.patch("bidnet.client.REQUEST_TIMEOUT", 5.0)
+    def test_client_does_not_go_back_to_an_old_leader(self):
+        client = self.start_client("ada")  # the old leader is the first one it tries
+        new_leader = self.nodes[1]
+        for node in self.nodes[1:]:  # the old leader missed the election
+            with node.lock:
+                node.leader_id = new_leader.id
+                node.election_no = 2
+        new_leader.send_udp(client.node.address, new_leader.message(
+            messages.LEADER_CHANGED, election_no=2))
+        self.assertTrue(wait_until(lambda: client.events.count("connected to the leader") == 2))
+        self.assertTrue(client.create("lamp", 10, 60)["ok"])
+        self.assertEqual((self.nodes[0].last_seq, new_leader.last_seq), (0, 1))
 
     def test_bidding_continues_after_a_leader_crash(self):
         seller, ada = self.start_client("seller"), self.start_client("ada")
