@@ -4,10 +4,14 @@ Every server keeps one AuctionHouse and applies the same operations in the same
 order, so all of them end up with the same highest bid and the same winner.
 `apply` must therefore depend only on the operations, never on the local clock.
 
+Every server also counts down the remaining time, but only the leader acts on it:
+an auction ends for everyone with the CLOSE_AUCTION operation.
+
 Prices are whole numbers.
 """
 
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 
 from bidnet import messages
 
@@ -27,6 +31,12 @@ class Auction:
     bidder_id: str | None = None
     bidder: str | None = None
     is_open: bool = True
+    # Local clock of this server, so it is not part of the shared state.
+    deadline: float = field(default=0.0, compare=False)
+
+    def remaining(self):
+        """Seconds until the auction ends."""
+        return max(0.0, self.deadline - time.monotonic()) if self.is_open else 0.0
 
 
 class AuctionHouse:
@@ -55,6 +65,21 @@ class AuctionHouse:
             self.results[(op["client_id"], op["req_id"])] = result
         return result
 
+    def expired(self):
+        """Ids of the auctions that are still open although their time is over."""
+        return [a.id for a in self.auctions.values() if a.is_open and a.remaining() == 0]
+
+    def remaining_times(self):
+        """Seconds left per open auction, for STATE_SYNC."""
+        return {str(a.id): a.remaining() for a in self.auctions.values() if a.is_open}
+
+    def set_remaining_times(self, times):
+        """Take over the times of the leader. Call after its operations were applied."""
+        for auction_id, seconds in times.items():
+            auction = self.auctions.get(int(auction_id))
+            if auction is not None:
+                auction.deadline = time.monotonic() + seconds
+
     def _carry_out(self, op):
         error = self.check(op)
         if error is not None:
@@ -67,6 +92,7 @@ class AuctionHouse:
                 seller=op["name"],
                 start_price=op["start_price"],
                 duration=op["duration"],
+                deadline=time.monotonic() + op["duration"],
             )
             self.auctions[auction.id] = auction
         else:

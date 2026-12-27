@@ -1,4 +1,6 @@
+import json
 import unittest
+from unittest import mock
 
 from bidnet import messages
 from bidnet.auction import AuctionHouse
@@ -74,6 +76,29 @@ class AuctionHouseTest(unittest.TestCase):
         self.house.apply({**bid("ada", 5), "req_id": 1})
         self.assertTrue(self.house.results[("seller", 1)]["ok"])
         self.assertFalse(self.house.results[("ada", 1)]["ok"])
+
+    def test_auction_expires_after_its_duration(self):
+        with mock.patch("bidnet.auction.time.monotonic") as clock:
+            clock.return_value = 100.0
+            self.house.apply(create(duration=60))
+            clock.return_value = 159.0
+            self.assertEqual(self.house.expired(), [])
+            clock.return_value = 160.0
+            self.assertEqual(self.house.expired(), [1])
+            self.house.apply(close())
+            self.assertEqual(self.house.expired(), [])
+
+    def test_new_server_takes_over_the_remaining_time(self):
+        new = AuctionHouse()
+        with mock.patch("bidnet.auction.time.monotonic") as clock:
+            clock.return_value = 100.0
+            self.house.apply(create(duration=60))
+            clock.return_value = 150.0
+            new.apply(create(duration=60))
+            self.assertEqual(new.auctions[1].remaining(), 60)
+            times = json.loads(json.dumps(self.house.remaining_times()))
+            new.set_remaining_times(times)
+            self.assertEqual(new.auctions[1].remaining(), 10)
 
     def test_same_operations_give_the_same_state(self):
         other = AuctionHouse()
