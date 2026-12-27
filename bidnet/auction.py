@@ -38,6 +38,19 @@ class Auction:
         """Seconds until the auction ends."""
         return max(0.0, self.deadline - time.monotonic()) if self.is_open else 0.0
 
+    def public(self):
+        """What clients may see. Leaves out the ids of the other clients."""
+        return {
+            "id": self.id,
+            "item": self.item,
+            "seller": self.seller,
+            "start_price": self.start_price,
+            "highest_bid": self.highest_bid,
+            "bidder": self.bidder,
+            "is_open": self.is_open,
+            "remaining": self.remaining(),
+        }
+
 
 class AuctionHouse:
     def __init__(self):

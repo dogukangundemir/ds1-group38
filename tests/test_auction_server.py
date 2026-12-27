@@ -2,7 +2,7 @@ import threading
 import time
 import unittest
 
-from bidnet import messages
+from bidnet import messages, network
 from bidnet.auction_server import AuctionServer
 from bidnet.node import Node
 
@@ -112,6 +112,32 @@ class AuctionServerTest(unittest.TestCase):
         self.set_leader(self.nodes[1], election_no=2)
         self.assertTrue(self.bid(1, 20, server=1)["ok"])
         self.assertEqual(self.nodes[1].last_seq, 2)
+
+    def subscribe(self):
+        connection = network.connect(self.nodes[0].address, timeout=5)
+        self.addCleanup(connection.close)
+        connection.send(self.client.message(messages.SNAPSHOT, req_id=1))
+        return connection, connection.receive()
+
+    def test_snapshot_is_followed_by_live_updates(self):
+        self.create(duration=1)
+        connection, snapshot = self.subscribe()
+        self.assertEqual([a["item"] for a in snapshot["auctions"]], ["lamp"])
+        self.bid(1, 20)
+        update = connection.receive()
+        self.assertEqual((update["type"], update["auction"]["highest_bid"]), ("UPDATE", 20))
+        self.assertNotIn(self.client.id, str(update["auction"]))
+        closed = connection.receive()
+        self.assertEqual((closed["type"], closed["auction"]["bidder"]), ("AUCTION_CLOSED", "ada"))
+
+    def test_clients_are_disconnected_when_the_leader_changes(self):
+        connection, _ = self.subscribe()
+        self.set_leader(self.nodes[1], election_no=2)
+        self.assertIsNone(connection.receive())
+
+    def test_backup_gives_no_snapshot(self):
+        message = self.client.message(messages.SNAPSHOT, req_id=1)
+        self.assertTrue(self.client.request(self.nodes[1].address, message)["retry"])
 
     def test_backup_names_the_leader(self):
         answer = self.create(server=1)

@@ -4,12 +4,16 @@
     node.start()
     server.start()
 
+SNAPSHOT returns all auctions and keeps the connection open for live updates: after
+it, every change arrives as UPDATE or AUCTION_CLOSED with the changed `auction`.
+
 Clients send CREATE_AUCTION and PLACE_BID with a `req_id` over TCP. The answer has
 the same type and `req_id`, plus `ok` and either `auction_id` or `error`. With
 `retry` set, the client should send the same request again, to `leader` if given.
 """
 
 import logging
+import queue
 import threading
 
 from bidnet import messages
@@ -21,6 +25,7 @@ log = logging.getLogger(__name__)
 
 PUBLISH_TIMEOUT = 5.0  # seconds to wait for a majority
 CLOSE_INTERVAL = 0.2  # seconds between two checks for expired auctions
+MAX_WAITING = 1000  # updates waiting for one slow client before it is dropped
 
 # Fields of a request that become part of the operation
 FIELDS = {
@@ -29,14 +34,46 @@ FIELDS = {
 }
 
 
+class Subscriber:
+    """Sends updates to one client in its own thread, so nobody waits for a slow one."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.is_open = True
+        self._waiting = queue.Queue(MAX_WAITING)
+        threading.Thread(target=self._send_loop, daemon=True).start()
+
+    def send(self, message):
+        """Never blocks. A client that cannot keep up has to connect again."""
+        try:
+            self._waiting.put_nowait(message)
+        except queue.Full:
+            self.close()
+
+    def close(self):
+        self.is_open = False
+        self.connection.close()
+
+    def _send_loop(self):
+        while self.is_open:
+            try:
+                self.connection.send(self._waiting.get(timeout=1.0))
+            except queue.Empty:
+                continue
+            except (OSError, ValueError):
+                self.close()
+
+
 class AuctionServer:
     def __init__(self, node, drop_rate=0.0):
         self.node = node
         self.house = AuctionHouse()  # protected by node.lock
         self.multicast = ReliableMulticast(node, self._deliver, drop_rate)
+        self._subscribers = []  # protected by node.lock
         self._stopped = threading.Event()
         for message_type in FIELDS:
             node.on(message_type, self._on_request)
+        node.on(messages.SNAPSHOT, self._on_snapshot)
 
     def start(self):
         self.multicast.start()
@@ -44,18 +81,58 @@ class AuctionServer:
 
     def stop(self):
         self._stopped.set()
+        self._drop_subscribers()
         self.multicast.stop()
 
     def _deliver(self, seq, op):
         """Called in the same order on every server, with the node lock held."""
-        self.house.apply(op)
+        result = self.house.apply(op)
+        if result["ok"]:
+            closed = op["type"] == messages.CLOSE_AUCTION
+            self._push(
+                messages.AUCTION_CLOSED if closed else messages.UPDATE,
+                auction=self.house.auctions[result["auction_id"]].public(),
+            )
+
+    # Live updates
+
+    def _on_snapshot(self, message, sender):
+        if not isinstance(sender, Connection):
+            return
+        req_id = message.get("req_id")
+        with self.node.lock:  # no update may get between the snapshot and the subscription
+            if self.node.is_leader:
+                auctions = [auction.public() for auction in self.house.auctions.values()]
+                subscriber = Subscriber(sender)
+                subscriber.send(self.node.message(
+                    messages.SNAPSHOT, req_id=req_id, ok=True,
+                    election_no=self.node.election_no, auctions=auctions))
+                self._subscribers.append(subscriber)
+                return
+            answer = self._not_leader()
+        sender.send(self.node.message(messages.SNAPSHOT, req_id=req_id, **answer))
+
+    def _push(self, message_type, **fields):
+        self._subscribers = [s for s in self._subscribers if s.is_open]
+        for subscriber in self._subscribers:
+            subscriber.send(self.node.message(message_type, **fields))
+
+    def _drop_subscribers(self):
+        """Close the connections, so the clients look for the new leader."""
+        with self.node.lock:
+            subscribers, self._subscribers = self._subscribers, []
+        for subscriber in subscribers:
+            subscriber.close()
 
     # Closing
 
     def _close_loop(self):
         while not self._stopped.wait(CLOSE_INTERVAL):
             with self.node.lock:
-                expired = self.house.expired() if self.node.is_leader else []
+                is_leader = self.node.is_leader
+                expired = self.house.expired() if is_leader else []
+            if not is_leader:
+                self._drop_subscribers()
             for auction_id in expired:
                 self._close(auction_id)
 
