@@ -73,6 +73,26 @@ class AuctionServerTest(unittest.TestCase):
             thread.join()
         self.assertTrue(wait_until(lambda: self.highest_bids() == [29, 29, 29]))
 
+    def closed(self):
+        return [bool(s.house.auctions) and not s.house.auctions[1].is_open
+                for s in self.servers]
+
+    def test_auction_closes_on_all_servers(self):
+        self.create(duration=1)
+        self.bid(1, 20)
+        self.assertTrue(wait_until(lambda: all(self.closed()), timeout=5))
+        self.assertEqual(self.bid(2, 30)["error"], "auction is closed")
+        self.assertEqual(self.highest_bids(), [20, 20, 20])
+
+    def test_new_leader_closes_the_auction(self):
+        self.create(duration=2)
+        self.assertTrue(wait_until(lambda: self.nodes[1].last_seq == 1))
+        self.servers[0].stop()
+        self.nodes[0].stop()
+        self.set_leader(self.nodes[1], election_no=2)
+        self.assertTrue(wait_until(lambda: self.closed()[1:] == [True, True]))
+        self.assertEqual(self.nodes[1].last_seq, 2)
+
     def test_low_bid_is_rejected_without_replicating_it(self):
         self.create()
         answer = self.bid(1, 5)

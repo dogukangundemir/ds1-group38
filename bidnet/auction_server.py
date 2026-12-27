@@ -10,6 +10,7 @@ the same type and `req_id`, plus `ok` and either `auction_id` or `error`. With
 """
 
 import logging
+import threading
 
 from bidnet import messages
 from bidnet.auction import AuctionHouse
@@ -19,6 +20,7 @@ from bidnet.network import Connection
 log = logging.getLogger(__name__)
 
 PUBLISH_TIMEOUT = 5.0  # seconds to wait for a majority
+CLOSE_INTERVAL = 0.2  # seconds between two checks for expired auctions
 
 # Fields of a request that become part of the operation
 FIELDS = {
@@ -32,18 +34,43 @@ class AuctionServer:
         self.node = node
         self.house = AuctionHouse()  # protected by node.lock
         self.multicast = ReliableMulticast(node, self._deliver, drop_rate)
+        self._stopped = threading.Event()
         for message_type in FIELDS:
             node.on(message_type, self._on_request)
 
     def start(self):
         self.multicast.start()
+        threading.Thread(target=self._close_loop, daemon=True).start()
 
     def stop(self):
+        self._stopped.set()
         self.multicast.stop()
 
     def _deliver(self, seq, op):
         """Called in the same order on every server, with the node lock held."""
         self.house.apply(op)
+
+    # Closing
+
+    def _close_loop(self):
+        while not self._stopped.wait(CLOSE_INTERVAL):
+            with self.node.lock:
+                expired = self.house.expired() if self.node.is_leader else []
+            for auction_id in expired:
+                self._close(auction_id)
+
+    def _close(self, auction_id):
+        """Close an auction on all servers. The winner is the highest bid ordered before."""
+        op = {
+            "type": messages.CLOSE_AUCTION,
+            "auction_id": auction_id,
+            "client_id": "auctioneer",  # with req_id: retries are stored only once
+            "req_id": auction_id,
+        }
+        try:
+            self.multicast.publish(op, PUBLISH_TIMEOUT)
+        except (NotLeaderError, TimeoutError) as error:  # tried again in the next round
+            log.warning("could not close auction %s: %r", auction_id, error)
 
     # Requests, each connection has its own thread in Node
 
