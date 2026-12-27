@@ -36,7 +36,7 @@ class AuctionClient:
         self._lock = threading.Condition()
         self._connection = None
         self._leader_id = None
-        self._election_no = 0
+        self._election_no = 0  # highest one seen, older leaders are ignored
         self._req_ids = itertools.count(1)
         self._answers = {}  # req_id -> queue for the answer
         self._found = queue.Queue()  # leader addresses from WELCOME
@@ -144,6 +144,7 @@ class AuctionClient:
         with self._lock:
             is_newer = message["election_no"] > self._election_no
             is_other = message["sender_id"] != self._leader_id
+            self._election_no = max(self._election_no, message["election_no"])
         if is_newer and is_other:
             self._disconnect()
 
@@ -158,7 +159,7 @@ class AuctionClient:
             snapshot = connection.receive() or {}
         except (OSError, ValueError):
             snapshot = {}
-        if snapshot.get("ok"):
+        if snapshot.get("ok") and snapshot["election_no"] >= self._election_no:
             connection.sock.settimeout(None)  # the next update may take long
             return connection, snapshot
         connection.close()
@@ -172,6 +173,9 @@ class AuctionClient:
         for auction in snapshot["auctions"]:
             self._store(auction)
         with self._lock:
+            if snapshot["election_no"] < self._election_no:  # replaced in the meantime
+                connection.close()
+                return
             self._connection = connection
             self._leader_id = snapshot["sender_id"]
             self._election_no = snapshot["election_no"]
