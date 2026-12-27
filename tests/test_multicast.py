@@ -104,7 +104,9 @@ class MulticastTest(unittest.TestCase):
     def test_retried_request_is_stored_once(self):
         self.start_group(3)
         op = {"client_id": "c1", "req_id": 1, "amount": 50}
+        self.assertFalse(self.parts[0].has_request("c1", 1))
         self.assertEqual(self.parts[0].publish(op), 1)
+        self.assertTrue(self.parts[0].has_request("c1", 1))
         self.assertEqual(self.parts[0].publish(op), 1)
         self.assert_all_delivered(1)
 

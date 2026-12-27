@@ -103,6 +103,15 @@ class ReliableMulticast:
                 self._changed.wait(min(remaining, RETRY_INTERVAL))
             return seq
 
+    def has_request(self, client_id, req_id):
+        """True if this server has already stored the request, committed or not.
+
+        The leader should then call `publish` with the same operation again instead of
+        checking it: `publish` does not add it twice, but waits for the majority.
+        """
+        with self.node.lock:
+            return (client_id, req_id) in self._requests
+
     def entries_after(self, seq):
         """Stored operations after `seq`, for STATE_SYNC and for a new leader."""
         with self.node.lock:
