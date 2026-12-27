@@ -1,0 +1,6 @@
+#!/bin/sh
+subject=$(grep -v '^#' "$1" | sed '/^[[:space:]]*$/d' | head -n 1)
+case "$subject" in
+  "" | "Merge "* | "fixup! "* | "squash! "*) exit 0 ;;
+esac
+exec sh scripts/check-message.sh "$subject"

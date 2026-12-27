@@ -53,6 +53,25 @@ Details are in the [updated project form](docs/updated-project-form.pdf) (see al
 | `UPDATE` / `AUCTION_CLOSED` | TCP | Leader → clients live updates after majority commit |
 | `DATA(election_no, seq, op)` / `ACK` / `NACK` | UDP IP multicast (`DATA`) / UDP unicast (`ACK`, `NACK`) | Reliable totally ordered replication leader ↔ backups |
 
+## Code
+
+Python 3.10 or newer, no other packages needed.
+
+| File | Content |
+|---|---|
+| `bidnet/config.py` | Ports, multicast group and timeouts |
+| `bidnet/messages.py` | Message names and JSON format |
+| `bidnet/network.py` | UDP sockets and length-prefixed TCP messages |
+| `bidnet/node.py` | `Node`: shared state (`members`, `leader_id`, `election_no`, `last_seq`), send methods and message handlers |
+
+Each part creates its own file in `bidnet/`, registers its handlers with `node.on(type, handler)` and sends with `node.send_udp`, `node.broadcast`, `node.multicast`, `node.send_tcp` or `node.request`. To test a part alone, create nodes and set `members`, `leader_id` and `election_no` by hand.
+
+Run the tests:
+
+```bash
+python -m unittest
+```
+
 ## Demo
 
 Run on at least two physical machines on a network that allows UDP broadcast and IP multicast (not eduroam). Demonstrate dynamic node join without preempting the active leader, simulated receiver-side UDP packet drop/reordering recovery via hold-back queue and `NACK`, and killing the leader mid-auction while bidding continues to the same winner.

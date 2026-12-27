@@ -18,6 +18,14 @@ cd ds1-group38
 
 The hooks stop you from committing or pushing on `main` by accident.
 
+## Tests
+
+```bash
+python -m unittest
+```
+
+GitHub runs the same tests for every pull request. It also checks the format of the title and the commit messages.
+
 ## Typical flow
 
 ```bash
@@ -39,4 +47,11 @@ git push --force-with-lease
 
 ## Commit messages
 
-Short and in the imperative: `Add broadcast discovery`, `Fix leader timeout`.
+Format: `<type>(<component>): <what changed>`, max. 72 characters.
+
+- Type: `add`, `fix`, `update`, `remove`, `test`, `docs`
+- Component: `shared`, `discovery`, `election`, `multicast`, `auction`, `client`, `ci`, `repo`
+
+Examples: `add(discovery): answer HELLO with WELCOME`, `fix(election): handle leader timeout`. Pull request titles use the same format, because they become the commit message on `main`.
+
+One commit per change. `./scripts/install-hooks.sh` also sets up the template in `.gitmessage`, which opens when you run `git commit` without `-m`. Run the script again if you installed the hooks before.
