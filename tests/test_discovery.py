@@ -50,6 +50,14 @@ class DiscoveryTest(unittest.TestCase):
         leader.stop()
         self.assertFalse(second.sync_state())
 
+    def test_searching_again_forgets_the_old_answer(self):
+        leader, first = self.new_node([])
+        first.start_server()
+        node, second = self.new_node([])
+        self.assertTrue(second.find_group())
+        leader.stop()
+        self.assertFalse(second.find_group())
+
 
 if __name__ == "__main__":
     unittest.main()

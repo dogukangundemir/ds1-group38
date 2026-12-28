@@ -23,6 +23,7 @@ class Discovery:
 
     def find_group(self):
         """Ask 'is anyone there?' three times. Call after node.start()."""
+        self._welcomed.clear()  # forget the answer of an earlier search
         for _ in range(3):
             self.node.broadcast(self.node.message(
                 messages.HELLO, role=self.node.role,
@@ -67,7 +68,8 @@ class Discovery:
 
     def _on_state_sync(self, message, connection):
         # only the leader is sure to have everything
-        ops = self.get_state() if self.node.is_leader else None
+        with self.node.lock:  # leadership must not change in between
+            ops = self.get_state() if self.node.is_leader else None
         connection.send(self.node.message(messages.STATE_SYNC, ops=ops))
 
     def _on_welcome(self, message, sender):
