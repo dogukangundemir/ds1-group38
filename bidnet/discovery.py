@@ -1,5 +1,5 @@
 """Discovery: find the group (HELLO / WELCOME), copy its state (STATE_SYNC)
-and join it (JOIN).
+join it (JOIN) and leave it (LEAVE).
 
 Try it in two terminals: python -m bidnet.discovery
 """
@@ -22,6 +22,7 @@ class Discovery:
         node.on(messages.WELCOME, self._on_welcome)
         node.on(messages.STATE_SYNC, self._on_state_sync)
         node.on(messages.JOIN, self._on_join)
+        node.on(messages.LEAVE, self._on_leave)
 
     def find_group(self):
         """Ask 'is anyone there?' three times. Call after node.start()."""
@@ -71,6 +72,44 @@ class Discovery:
             return False
         self._use_list(reply)
         return True
+
+    def leave(self):
+        """Tell the leader that this server is shutting down.
+
+        A leader that stops sends nothing: the election notices it is gone.
+        """
+        with self.node.lock:
+            if self.node.is_leader:
+                return
+            address = self.node.members.get(self.node.leader_id)
+        if address is not None:
+            self.node.send_tcp(address, self.node.message(messages.LEAVE))
+
+    def remove_member(self, server_id):
+        """Leader only: take a server off the list and tell the others.
+
+        For servers that left or crashed. Returns False if nothing changed.
+        """
+        node = self.node
+        with node.lock:
+            if (not node.is_leader or server_id == node.id
+                    or server_id not in node.members):
+                return False
+            del node.members[server_id]
+            node.view_ver += 1
+            update = node.message(
+                messages.LEAVE, members=dict(node.members),
+                view_ver=node.view_ver)
+        for other_id, address in update["members"].items():
+            if other_id != node.id:
+                node.send_tcp(address, update)
+        return True
+
+    def _on_leave(self, message, connection):
+        if "members" in message:  # the leader sends the new server list
+            self._use_list(message)
+        else:  # a server says goodbye
+            self.remove_member(message["sender_id"])
 
     def _on_join(self, message, connection):
         if "members" in message:  # the leader sends the new server list
@@ -156,4 +195,5 @@ if __name__ == "__main__":
                 print("servers in the group:", shown)
             time.sleep(1)
     except KeyboardInterrupt:
+        discovery.leave()
         node.stop()

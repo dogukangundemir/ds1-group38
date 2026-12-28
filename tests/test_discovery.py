@@ -78,6 +78,36 @@ class DiscoveryTest(unittest.TestCase):
         self.assertFalse(third.join())
         self.assertNotIn(node.id, leader.members)
 
+    def new_group(self, size):
+        servers = []
+        for _ in range(size):
+            node, discovery = self.new_node([])
+            self.assertTrue(discovery.start_server())
+            servers.append((node, discovery))
+        for node, _ in servers:
+            self.wait_until(lambda: len(node.members) == size)
+        return servers
+
+    def test_server_that_leaves_is_removed_everywhere(self):
+        (leader, _), (backup, _), (leaving, discovery) = self.new_group(3)
+        discovery.leave()
+        leaving.stop()
+        for node in (leader, backup):
+            self.wait_until(lambda: leaving.id not in node.members)
+            self.assertEqual(len(node.members), 2)
+
+    def test_leader_can_remove_a_crashed_server(self):
+        (leader, first), (backup, _), (crashed, _) = self.new_group(3)
+        crashed.stop()
+        self.assertTrue(first.remove_member(crashed.id))
+        self.wait_until(lambda: crashed.id not in backup.members)
+        self.assertFalse(first.remove_member(crashed.id))  # already gone
+
+    def test_backup_cannot_remove_servers(self):
+        (leader, _), (backup, second) = self.new_group(2)
+        self.assertFalse(second.remove_member(leader.id))
+        self.assertIn(leader.id, backup.members)
+
     def test_copy_fails_if_leader_is_gone(self):
         leader, first = self.new_node([])
         first.start_server()
