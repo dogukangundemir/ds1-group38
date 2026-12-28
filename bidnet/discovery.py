@@ -1,4 +1,5 @@
-"""Discovery: find the group (HELLO / WELCOME) and copy its state (STATE_SYNC).
+"""Discovery: find the group (HELLO / WELCOME), copy its state (STATE_SYNC)
+and join it (JOIN).
 
 Try it in two terminals: python -m bidnet.discovery
 """
@@ -20,6 +21,7 @@ class Discovery:
         node.on(messages.HELLO, self._on_hello)
         node.on(messages.WELCOME, self._on_welcome)
         node.on(messages.STATE_SYNC, self._on_state_sync)
+        node.on(messages.JOIN, self._on_join)
 
     def find_group(self):
         """Ask 'is anyone there?' three times. Call after node.start()."""
@@ -33,12 +35,12 @@ class Discovery:
         return False
 
     def start_server(self):
-        """Find a group and copy its state, or start a new one as leader.
+        """Find a group and join it, or start a new one as leader.
 
-        Returns False if there is a group but the state could not be copied.
+        Returns False if there is a group but joining it did not work.
         """
         if self.find_group():
-            return self.sync_state()
+            return self.sync_state() and self.join()
         with self.node.lock:
             self.node.leader_id = self.node.id
             self.node.election_no = 1
@@ -56,6 +58,55 @@ class Discovery:
             return False
         self.set_state(reply["ops"])
         return True
+
+    def join(self):
+        """Ask the leader to add this server to the group."""
+        with self.node.lock:
+            address = self.node.members.get(self.node.leader_id)
+        if address is None:
+            return False
+        reply = self.node.request(address, self.node.message(
+            messages.JOIN, ip=self.node.ip, port=self.node.port))
+        if reply is None or reply.get("members") is None:
+            return False
+        self._use_list(reply)
+        return True
+
+    def _on_join(self, message, connection):
+        if "members" in message:  # the leader sends the new server list
+            self._use_list(message)
+        else:  # a new server asks to be added
+            self._add_member(message, connection)
+
+    def _add_member(self, message, connection):
+        node = self.node
+        new_id = message["sender_id"]
+        with node.lock:
+            if not node.is_leader:
+                connection.send(node.message(messages.JOIN, members=None))
+                return
+            node.members[new_id] = (message["ip"], message["port"])
+            node.view_ver += 1
+            update = node.message(
+                messages.JOIN, members=dict(node.members),
+                view_ver=node.view_ver)
+        connection.send(update)
+        # tell the other servers, outside the lock because TCP can be slow
+        for server_id, address in update["members"].items():
+            if server_id not in (node.id, new_id):
+                node.send_tcp(address, update)
+
+    def _use_list(self, message):
+        """Replace the server list, if it is from the leader and newer."""
+        node = self.node
+        with node.lock:
+            if (message["sender_id"] != node.leader_id
+                    or message["view_ver"] <= node.view_ver):
+                return
+            node.members.clear()
+            for server_id, address in message["members"].items():
+                node.members[server_id] = tuple(address)
+            node.view_ver = message["view_ver"]
 
     def _on_hello(self, message, sender):
         node = self.node
@@ -98,7 +149,11 @@ if __name__ == "__main__":
     print("state:    ", ops if ready else "could not copy it from the leader")
     print("running, press Ctrl+C to stop")
     try:
+        shown = None
         while True:
+            if len(node.members) != shown:
+                shown = len(node.members)
+                print("servers in the group:", shown)
             time.sleep(1)
     except KeyboardInterrupt:
         node.stop()

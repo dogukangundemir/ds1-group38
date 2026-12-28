@@ -1,3 +1,4 @@
+import time
 import unittest
 from unittest import mock
 
@@ -41,6 +42,41 @@ class DiscoveryTest(unittest.TestCase):
         client, discovery = self.new_node([], role="client")
         self.assertTrue(discovery.find_group())
         self.assertEqual(client.leader_id, leader.id)
+
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 2
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(condition())
+
+    def test_every_server_gets_the_new_list(self):
+        nodes = []
+        for _ in range(3):
+            node, discovery = self.new_node([])
+            self.assertTrue(discovery.start_server())
+            nodes.append(node)
+        everyone = {node.id: node.address for node in nodes}
+        for node in nodes:  # the older servers get the list a moment later
+            self.wait_until(lambda: node.members == everyone)
+            self.assertEqual(node.view_ver, 2)
+
+    def test_client_is_not_added(self):
+        leader, first = self.new_node([])
+        first.start_server()
+        client, discovery = self.new_node([], role="client")
+        self.assertTrue(discovery.find_group())
+        self.assertEqual(list(leader.members), [leader.id])
+
+    def test_only_the_leader_adds_servers(self):
+        leader, first = self.new_node([])
+        first.start_server()
+        backup, second = self.new_node([])
+        second.start_server()
+        node, third = self.new_node([])
+        self.assertTrue(third.find_group())
+        node.leader_id = backup.id  # ask the wrong server
+        self.assertFalse(third.join())
+        self.assertNotIn(node.id, leader.members)
 
     def test_copy_fails_if_leader_is_gone(self):
         leader, first = self.new_node([])
