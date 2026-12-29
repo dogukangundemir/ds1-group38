@@ -139,7 +139,8 @@ class AuctionServerTest(unittest.TestCase):
         self.assertTrue(self.bid(1, 20).get("retry"))
         with self.nodes[0].lock:  # the crashed backups leave the group
             self.nodes[0].members = {self.nodes[0].id: self.nodes[0].address}
-        self.assertTrue(self.bid(1, 20)["ok"])
+        # It is committed in the next round of the multicast, which may take a moment.
+        self.assertTrue(wait_until(lambda: self.bid(1, 20)["ok"]))
         self.assertTrue(wait_until(lambda: not auction.is_open))
         self.assertEqual(auction.highest_bid, 20)
 

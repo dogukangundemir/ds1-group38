@@ -22,6 +22,12 @@ def set_leader(nodes, leader, election_no):
             node.election_no = election_no
 
 
+def copy_missing(source, target):
+    """What the election does first: a new leader needs every stored operation."""
+    after = target.node.last_seq
+    target.multicast.add_entries(after + 1, source.multicast.entries_after(after))
+
+
 def bid(client, amount):
     answer = client.bid(1, amount)
     print(f"{client.name} bids {amount}: {'accepted' if answer['ok'] else answer['error']}")
@@ -43,6 +49,7 @@ def play(nodes, servers):
     print("the leader crashes")
     servers[0].stop()
     nodes[0].stop()
+    copy_missing(servers[2], servers[1])
     set_leader(nodes[1:], nodes[1], election_no=2)
     bid(ada, 30)
 
