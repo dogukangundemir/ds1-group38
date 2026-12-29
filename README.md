@@ -32,8 +32,8 @@ Client-server model with a replicated server group: one **leader** (auctioneer a
 | Part | Approach | Owner |
 |---|---|---|
 | Dynamic discovery | UDP broadcast `HELLO(role, id, ip, port)` (self-broadcasts ignored), unicast `WELCOME` with group view, view version, leader, `election_no`, and `last_seq`; new servers run `STATE_SYNC` before joining (`JOIN`) as backups; periodic leader `LEADER_CHANGED` UDP broadcasts let clients reconnect and catch concurrent startups; `LEAVE` on exit | TBD |
-| Voting (leader election) | Bully algorithm over TCP using auto-generated UUIDs, triggered only on initial startup, concurrent dual-leader conflict, or leader failure (a healthy working leader is never replaced when a higher-ID server joins); each election increments `election_no` so messages from stale leaders or abandoned elections are ignored; new leader reconciles missing log entries, restarts local monotonic auction timers, and broadcasts `LEADER_CHANGED` over UDP | TBD |
-| Fault tolerance | Tolerates crash faults (leader, backup, client) and omission faults; star UDP heartbeats (`Leader ↔ Backups`) carry `(id, election_no, last_seq)` every 1 s (4 s timeout: leader removes crashed backups and updates `view_ver` via `LEAVE`; backups trigger Bully election on leader timeout); majority commit is `floor(N/2) + 1` of active servers (including leader); clients reconnect via `LEADER_CHANGED`/discovery, fetch a snapshot, and retry unacknowledged requests | TBD |
+| Voting (leader election) | Bully algorithm over TCP using auto-generated UUIDs, triggered only on initial startup, concurrent dual-leader conflict, or leader failure (a healthy working leader is never replaced when a higher-ID server joins); each election increments `election_no` so messages from stale leaders or abandoned elections are ignored; new leader reconciles missing log entries, restarts local monotonic auction timers, and broadcasts `LEADER_CHANGED` over UDP | Mahdi Saadatbakht |
+| Fault tolerance | Tolerates crash faults (leader, backup, client) and omission faults; star UDP heartbeats (`Leader ↔ Backups`) carry `(id, election_no, last_seq)` every 1 s (4 s timeout: leader removes crashed backups and updates `view_ver` via `LEAVE`; backups trigger Bully election on leader timeout); majority commit is `floor(N/2) + 1` of active servers (including leader); clients reconnect via `LEADER_CHANGED`/discovery, fetch a snapshot, and retry unacknowledged requests | Mahdi Saadatbakht |
 | Reliable ordered multicast | Sequencer-based total order over UDP IP multicast (`239.x.x.x`, `IP_ADD_MEMBERSHIP`, `IP_MULTICAST_TTL=1`; leader as sequencer); replicates `CREATE_AUCTION`, `PLACE_BID`, and `CLOSE_AUCTION` as `DATA(election_no, seq, op)`; backups hold out-of-order messages in a hold-back queue and send unicast UDP `NACK` for gaps (also triggered by leader heartbeat `last_seq`) and unicast `ACK` on delivery; leader retries unacknowledged `DATA` on timeout and treats backup heartbeat `last_seq` as cumulative `ACK`; duplicates dropped by `(client_id, req_id)` | TBD |
 | Auction logic and client | Items, bids, local monotonic duration timers, explicit replicated `CLOSE_AUCTION` (avoids clock skew), console/GUI client | Hazal Kantar |
 
@@ -48,6 +48,7 @@ Details are in the [updated project form](docs/updated-project-form.pdf) (see al
 | `JOIN` / `LEAVE` | TCP | Update the leader-maintained server group view (`view_ver`) |
 | `HEARTBEAT` | UDP (`Leader ↔ Backups`) | Failure detection, tail-loss check, and cumulative `ACK` via `last_seq` |
 | `ELECTION` / `ANSWER` / `COORDINATOR` | TCP | Bully leader election between servers |
+| `LOG_SYNC` | TCP | Reconcile missing log entries and view version from surviving peers before a new leader takes over |
 | `LEADER_CHANGED` | UDP broadcast (on election & periodically) | Notify clients of the active leader and detect concurrent initial leaders |
 | `CREATE_AUCTION` / `PLACE_BID` / `SNAPSHOT` | TCP | Client → leader requests |
 | `UPDATE` / `AUCTION_CLOSED` | TCP | Leader → clients live updates after majority commit |
@@ -63,6 +64,8 @@ Python 3.10 or newer, no other packages needed.
 | `bidnet/messages.py` | Message names and JSON format |
 | `bidnet/network.py` | UDP sockets and length-prefixed TCP messages |
 | `bidnet/node.py` | `Node`: shared state (`members`, `leader_id`, `election_no`, `last_seq`), send methods and message handlers |
+| `bidnet/heartbeat.py` | `HeartbeatMonitor`: star UDP heartbeats (`Leader ↔ Backups`), failure detection timeouts, and periodic `LEADER_CHANGED` broadcasts |
+| `bidnet/election.py` | `Election`: TCP Bully leader election with `election_no`, pre-takeover `LOG_SYNC`, dual-leader resolution, and `COORDINATOR` handover |
 | `bidnet/multicast.py` | `ReliableMulticast`: leader calls `publish(op)`, every server gets `deliver(seq, op)` in the same order; `entries_after` and `add_entries` copy the log for `STATE_SYNC` and a new leader |
 | `bidnet/auction.py` | `AuctionHouse`: the rules for creating, bidding and closing; `remaining_times` and `set_remaining_times` copy the time left for `STATE_SYNC` |
 | `bidnet/auction_server.py` | `AuctionServer`: leader answers clients, replicates their requests with `ReliableMulticast`, closes expired auctions and sends live updates |
@@ -81,6 +84,12 @@ Run the multicast demo (three servers, 30% message loss):
 
 ```bash
 python -m examples.multicast_demo
+```
+
+Run the election demo (three servers, automatic Bully failover after leader crash):
+
+```bash
+python -m examples.election_demo
 ```
 
 Run the auction demo (three servers, a leader crash and a winner):

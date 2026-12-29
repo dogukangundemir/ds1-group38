@@ -30,7 +30,7 @@ class Node:
         self.lock = threading.RLock()
         self.members = {}  # server id -> (ip, port), including this server
         self.view_ver = 0  # version of `members`
-        self.leader_id = None
+        self.leader_id: str | None = None
         self.election_no = 0
         self.last_seq = 0  # last operation stored without a gap
 
