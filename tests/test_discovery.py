@@ -1,8 +1,9 @@
+import queue
 import time
 import unittest
 from unittest import mock
 
-from bidnet import config
+from bidnet import config, discovery, messages
 from bidnet.discovery import Discovery
 from bidnet.node import Node
 
@@ -13,6 +14,9 @@ class DiscoveryTest(unittest.TestCase):
         patch = mock.patch.object(config, "DISCOVERY_PORT", 50900)
         patch.start()
         self.addCleanup(patch.stop)
+        faster = mock.patch.object(discovery, "ANNOUNCE_INTERVAL", 0.05)
+        faster.start()
+        self.addCleanup(faster.stop)
 
     def new_node(self, ops, role="server"):
         node = Node(role)
@@ -123,6 +127,29 @@ class DiscoveryTest(unittest.TestCase):
         self.assertTrue(second.find_group())
         leader.stop()
         self.assertFalse(second.find_group())
+
+    def test_only_the_leader_announces_itself(self):
+        client = Node("client")
+        heard = queue.Queue()
+        client.on(messages.LEADER_CHANGED, lambda message, _: heard.put(message))
+        self.addCleanup(client.stop)
+        client.start()
+        (leader, _), _backup = self.new_group(2)
+        for _ in range(5):
+            message = heard.get(timeout=2)
+            self.assertEqual(message["sender_id"], leader.id)
+            self.assertEqual(message["election_no"], 1)
+
+    def test_two_leaders_notice_each_other(self):
+        heard = queue.Queue()
+        for _ in range(2):  # both start a group of their own
+            node, search = self.new_node([])
+            search.on_other_leader = lambda other, _, me=node.id: heard.put((me, other))
+            node.leader_id, node.election_no = node.id, 1
+            search.start_announcing()
+        pairs = set()
+        while len(pairs) < 2:
+            pairs.add(heard.get(timeout=2))
 
 
 if __name__ == "__main__":

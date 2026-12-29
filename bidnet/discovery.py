@@ -1,19 +1,29 @@
 """Discovery: find the group (HELLO / WELCOME), copy its state (STATE_SYNC)
-join it (JOIN) and leave it (LEAVE).
+join it (JOIN), leave it (LEAVE) and announce its leader (LEADER_CHANGED).
 
 Try it in two terminals: python -m bidnet.discovery
 """
 
+import logging
 import threading
 import time
 
 from bidnet import messages
 from bidnet.node import Node
 
+ANNOUNCE_INTERVAL = 2.0  # seconds between two LEADER_CHANGED
+
+log = logging.getLogger(__name__)
+
 
 class Discovery:
-    def __init__(self, node, get_state, set_state):
-        """get_state() returns the operations so far, set_state(ops) stores them."""
+    def __init__(self, node, get_state, set_state, on_other_leader=None):
+        """get_state() returns the operations so far, set_state(ops) stores them.
+
+        on_other_leader(server_id, election_no) is called on a leader that hears
+        another leader. It must return quickly.
+        """
+        self.on_other_leader = on_other_leader
         self.node = node
         self.get_state = get_state
         self.set_state = set_state
@@ -23,6 +33,7 @@ class Discovery:
         node.on(messages.STATE_SYNC, self._on_state_sync)
         node.on(messages.JOIN, self._on_join)
         node.on(messages.LEAVE, self._on_leave)
+        node.on(messages.LEADER_CHANGED, self._on_leader_changed)
 
     def find_group(self):
         """Ask 'is anyone there?' three times. Call after node.start()."""
@@ -41,11 +52,39 @@ class Discovery:
         Returns False if there is a group but joining it did not work.
         """
         if self.find_group():
-            return self.sync_state() and self.join()
-        with self.node.lock:
-            self.node.leader_id = self.node.id
-            self.node.election_no = 1
+            if not (self.sync_state() and self.join()):
+                return False
+        else:
+            with self.node.lock:
+                self.node.leader_id = self.node.id
+                self.node.election_no = 1
+        self.start_announcing()
         return True
+
+    def start_announcing(self):
+        """While this server is the leader, tell everyone every few seconds.
+
+        Backups run this too, so a newly elected leader starts by itself.
+        """
+        threading.Thread(target=self._announce, daemon=True).start()
+
+    def _announce(self):
+        node = self.node
+        while not node._stopped.wait(ANNOUNCE_INTERVAL):  # ends on node.stop()
+            with node.lock:
+                if not node.is_leader:
+                    continue
+                message = node.message(
+                    messages.LEADER_CHANGED, election_no=node.election_no)
+            node.broadcast(message)
+
+    def _on_leader_changed(self, message, sender):
+        with self.node.lock:
+            if not self.node.is_leader:
+                return
+        log.warning("there is a second leader: %s", message["sender_id"])
+        if self.on_other_leader is not None:
+            self.on_other_leader(message["sender_id"], message["election_no"])
 
     def sync_state(self):
         """Ask the leader for everything that happened so far."""
