@@ -127,7 +127,7 @@ class HeartbeatMonitor:
         try:
             for server_id in server_ids:
                 with self.node.lock:
-                    if not self._active or self._term != term:
+                    if not self._active or (self.node.leader_id, self.node.election_no) != term:
                         return
                 self._safe_call(self._on_backup_timeout, server_id)
         finally:

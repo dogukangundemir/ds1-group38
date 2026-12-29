@@ -78,9 +78,12 @@ class Election:
         self._thread = None
 
         # node.election_no is the decided term; _active_round is running now;
-        # _pending_round is a higher round queued to run next.
+        # _pending_round is a higher round queued next; _awaiting_round is a
+        # higher round we fenced ourselves for during LOG_SYNC while awaiting COORDINATOR.
         self._pending_round = 0
         self._active_round = 0
+        self._awaiting_round = 0
+        self._await_deadline = 0.0
 
         self._heartbeats = HeartbeatMonitor(
             node,
@@ -121,7 +124,15 @@ class Election:
         with self._cond:
             if not self._active:
                 return
-            next_round = max(self.node.election_no, self._active_round, self._pending_round) + 1
+            next_round = (
+                max(
+                    self.node.election_no,
+                    self._active_round,
+                    self._pending_round,
+                    self._awaiting_round,
+                )
+                + 1
+            )
             self._request_round(next_round)
 
     def _on_leader_timeout(self, timed_out_election_no):
@@ -131,6 +142,7 @@ class Election:
                 or timed_out_election_no != self.node.election_no
                 or self._active_round > 0
                 or self._pending_round > self.node.election_no
+                or self._awaiting_round > self.node.election_no
             ):
                 return
             self._request_round(self.node.election_no + 1)
@@ -140,6 +152,7 @@ class Election:
             round_no > self.node.election_no
             and round_no > self._active_round
             and round_no > self._pending_round
+            and round_no > self._awaiting_round
         ):
             self._pending_round = round_no
             self._cond.notify_all()
@@ -150,6 +163,7 @@ class Election:
             or self._stopped.is_set()
             or self.node.election_no >= round_no
             or self._pending_round > round_no
+            or self._awaiting_round >= round_no
         )
 
     # Bully protocol
@@ -157,18 +171,39 @@ class Election:
     def _election_loop(self):
         while True:
             with self._cond:
-                self._cond.wait_for(
-                    lambda: self._stopped.is_set() or self._pending_round > self.node.election_no
-                )
+                while not self._stopped.is_set() and self._pending_round <= self.node.election_no:
+                    if self._awaiting_round <= self.node.election_no:
+                        self._awaiting_round = 0
+                        self._cond.wait()
+                        continue
+                    remaining = self._await_deadline - time.monotonic()
+                    if remaining <= 0:
+                        next_round = self._awaiting_round + 1
+                        self._awaiting_round = 0
+                        self._request_round(next_round)
+                        break
+                    self._cond.wait(remaining)
+
                 if self._stopped.is_set():
                     return
                 round_no = self._pending_round
                 self._pending_round = 0
+                if self._awaiting_round < round_no:
+                    self._awaiting_round = 0
                 self._active_round = round_no
             try:
                 self._run_election(round_no)
             except Exception:
                 log.exception("election round %s failed", round_no)
+                with self._cond:
+                    if (
+                        self._active
+                        and self.node.leader_id is None
+                        and self._awaiting_round <= self.node.election_no
+                        and self._pending_round <= self.node.election_no
+                    ):
+                        self._awaiting_round = round_no
+                        self._await_deadline = time.monotonic() + config.TCP_TIMEOUT
             finally:
                 with self._cond:
                     self._active_round = 0
@@ -182,11 +217,12 @@ class Election:
             self._wait_for_winner(round_no)
             return
 
-        with self._cond:
-            if self._superseded(round_no):
-                return
+        outcome, unreachable, max_view_ver, base_seq, missing_ops = self._sync_missing_ops(
+            round_no, dead_peers
+        )
+        if outcome != "ready":
+            return
 
-        unreachable, max_view_ver, base_seq, missing_ops = self._sync_missing_ops(dead_peers)
         dead_peers |= unreachable
         self._take_leadership(round_no, dead_peers, max_view_ver, base_seq, missing_ops)
 
@@ -247,8 +283,12 @@ class Election:
                     return
                 self._cond.wait(remaining)
 
-    def _sync_missing_ops(self, dead_peers):
+    def _sync_missing_ops(self, round_no, dead_peers):
         with self._cond:
+            if self._superseded(round_no):
+                return "abort", set(), -1, 0, []
+            # Fence ourselves before reading last_seq so old-term DATA cannot slip in.
+            self.node.leader_id = None
             base_seq = self.node.last_seq
             peers = [
                 (server_id, address)
@@ -256,7 +296,11 @@ class Election:
                 if server_id != self.node.id and server_id not in dead_peers
             ]
 
-        request = self.node.message(messages.LOG_SYNC, after_seq=base_seq)
+        request = self.node.message(
+            messages.LOG_SYNC,
+            election_no=round_no,
+            after_seq=base_seq,
+        )
         replies = _call_peers(
             peers,
             lambda peer: self.node.request(peer[1], request, config.TCP_TIMEOUT),
@@ -265,6 +309,8 @@ class Election:
         best_ops = []
         best_rank = (0, -1)
         max_view_ver = -1
+        higher_no = 0
+        redirect = None
         unreachable = set()
 
         for (server_id, _), reply in replies:
@@ -279,12 +325,40 @@ class Election:
             view_ver = reply.get("view_ver")
             if _non_negative_int(view_ver):
                 max_view_ver = max(max_view_ver, view_ver)
+            if peer_no >= round_no:
+                if peer_no > higher_no:
+                    higher_no = peer_no
+                    redirect = None
+                if (
+                    peer_no == higher_no
+                    and isinstance(reply.get("leader_id"), str)
+                    and reply["leader_id"]
+                ):
+                    redirect = reply
+                continue
             ops = reply.get("ops")
             if isinstance(ops, list) and (len(ops), peer_no) > best_rank:
                 best_rank = (len(ops), peer_no)
                 best_ops = ops
 
-        return unreachable, max_view_ver, base_seq, best_ops
+        if higher_no >= round_no:
+            known_dead = dead_peers | unreachable
+            if (
+                redirect is not None
+                and redirect["leader_id"] not in known_dead
+                and redirect["leader_id"] != self.node.id
+            ):
+                self._handle_leader_announcement(
+                    redirect["leader_id"],
+                    redirect["election_no"],
+                    _read_address(redirect),
+                )
+            else:
+                with self._cond:
+                    self._request_round(higher_no + 1)
+            return "abort", unreachable, max_view_ver, base_seq, []
+
+        return "ready", unreachable, max_view_ver, base_seq, best_ops
 
     def _take_leadership(self, round_no, dead_peers, max_view_ver, base_seq, missing_ops):
         with self._cond:
@@ -370,19 +444,40 @@ class Election:
     def _on_log_sync(self, message, connection):
         if not isinstance(connection, Connection):
             return
+        election_no = message.get("election_no")
         after_seq = message.get("after_seq", 0)
-        if not _non_negative_int(after_seq):
+        if not _positive_int(election_no) or not _non_negative_int(after_seq):
             return
         with self._cond:
             if not self._active:
                 return
-            ops = list(self._entries_after(after_seq)) if self._entries_after is not None else []
-            reply = self.node.message(
-                messages.LOG_SYNC,
-                ops=ops,
-                election_no=self.node.election_no,
-                view_ver=self.node.view_ver,
-            )
+            if election_no > self.node.election_no:
+                # Fence this server so no old-term ops can be stored or sent after replying.
+                self.node.leader_id = None
+                if self._pending_round <= election_no:
+                    self._pending_round = 0
+                if election_no > self._awaiting_round:
+                    self._awaiting_round = election_no
+                    self._await_deadline = time.monotonic() + 2 * config.TCP_TIMEOUT
+                    self._cond.notify_all()
+                ops = list(self._entries_after(after_seq)) if self._entries_after is not None else []
+                reply = self.node.message(
+                    messages.LOG_SYNC,
+                    ops=ops,
+                    election_no=self.node.election_no,
+                    view_ver=self.node.view_ver,
+                )
+            else:
+                leader_address = self.node.members.get(self.node.leader_id)
+                extra = {"ip": leader_address[0], "port": leader_address[1]} if leader_address else {}
+                reply = self.node.message(
+                    messages.LOG_SYNC,
+                    ops=[],
+                    election_no=self.node.election_no,
+                    view_ver=self.node.view_ver,
+                    leader_id=self.node.leader_id,
+                    **extra,
+                )
         connection.send(reply)
 
     def _on_coordinator(self, message, connection):
@@ -405,7 +500,13 @@ class Election:
             return
         with self._cond:
             # Ignore stray broadcasts while Discovery is still syncing a joining server.
-            if self.node.leader_id is None and self._active_round == 0 and self._pending_round == 0:
+            if (
+                self.node.leader_id is None
+                and self.node.election_no == 0
+                and self._active_round == 0
+                and self._pending_round == 0
+                and self._awaiting_round == 0
+            ):
                 return
         self._handle_leader_announcement(
             message["sender_id"], election_no, _read_address(message)
@@ -451,6 +552,8 @@ class Election:
                 self.node.members.setdefault(self.node.id, self.node.address)
                 if self._pending_round <= election_no:
                     self._pending_round = 0
+                if self._awaiting_round <= election_no:
+                    self._awaiting_round = 0
                 self._cond.notify_all()
 
         if is_new_term:

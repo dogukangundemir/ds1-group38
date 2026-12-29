@@ -7,7 +7,7 @@ from unittest import mock
 from bidnet import config, messages
 from bidnet.discovery import Discovery
 from bidnet.election import Election
-from bidnet.multicast import ReliableMulticast
+from bidnet.multicast import NotLeaderError, ReliableMulticast
 from bidnet.node import Node
 
 
@@ -616,7 +616,13 @@ class ElectionTest(unittest.TestCase):
         peer.send_tcp(node.address, peer.message(messages.COORDINATOR, election_no=6, ip=peer.ip, port=peer.port))
         time.sleep(0.1)
         self.assertEqual((node.leader_id, node.election_no), ("s2", 1))
-        self.assertIsNone(peer.request(node.address, peer.message(messages.LOG_SYNC, after_seq=0), timeout=0.15))
+        self.assertIsNone(
+            peer.request(
+                node.address,
+                peer.message(messages.LOG_SYNC, election_no=2, after_seq=0),
+                timeout=0.15,
+            )
+        )
 
     def test_single_initiator_cold_start_delivers_coordinator_to_passive_peers(self):
         nodes, elections = self.start_cluster(["s1", "s2", "s3"], leader_index=None, election_no=0)
@@ -675,8 +681,8 @@ class ElectionTest(unittest.TestCase):
 
             orig_sync = e2._sync_missing_ops
 
-            def supersede_during_sync(dead_peers):
-                result = orig_sync(dead_peers)
+            def supersede_during_sync(round_no, dead_peers):
+                result = orig_sync(round_no, dead_peers)
                 # Another leader finishes a higher round before e2 can take leadership.
                 with s2.lock:
                     s2.leader_id = "s3"
@@ -715,6 +721,134 @@ class ElectionTest(unittest.TestCase):
             )
         )
         self.assertEqual({n.view_ver for n in nodes}, {nodes[2].view_ver})
+
+    def test_live_old_leader_publishing_during_election_never_diverges(self):
+        with mock.patch.object(config, "HEARTBEAT_TIMEOUT", 20.0):
+            # Live old leader publishing from 4 concurrent threads while a backup starts
+            # an election (both lower-ID old leader handoff and higher-ID leader re-election).
+            scenarios = [(0, 4), (2, 2)]
+            for leader_index, runs in scenarios:
+                for run in range(runs):
+                    nodes, elections, multicasts, delivered = self.start_multicast_cluster(
+                        ["s0", "s1", "s2"], leader_index=leader_index
+                    )
+                    stop_publishing = threading.Event()
+                    started = threading.Event()
+
+                    def publisher(
+                        worker_id,
+                        mc=multicasts[leader_index],
+                        stop=stop_publishing,
+                        ready=started,
+                        tag=f"{leader_index}-{run}",
+                    ):
+                        req = 0
+                        while not stop.is_set():
+                            req += 1
+                            op = {"client_id": f"w{tag}-{worker_id}", "req_id": req, "v": req}
+                            try:
+                                mc.publish(op, timeout=0.5)
+                                ready.set()
+                            except (NotLeaderError, TimeoutError):
+                                if stop.is_set():
+                                    return
+                                time.sleep(0.005)
+
+                    workers = [
+                        threading.Thread(target=publisher, args=(i,), daemon=True)
+                        for i in range(4)
+                    ]
+                    for worker in workers:
+                        worker.start()
+
+                    self.assertTrue(started.wait(timeout=2.0))
+                    elections[1].start_election()
+
+                    self.assertTrue(
+                        wait_until(
+                            lambda ns=nodes: all(
+                                n.leader_id == "s2" and n.election_no >= 2 for n in ns
+                            ),
+                            timeout=3.0,
+                        )
+                    )
+                    stop_publishing.set()
+                    for worker in workers:
+                        worker.join(timeout=1.5)
+
+                    # Publish more ops on the new leader and verify identical logs and deliveries.
+                    for i in range(1, 6):
+                        multicasts[2].publish(
+                            {
+                                "client_id": f"after-{leader_index}-{run}",
+                                "req_id": i,
+                                "v": 1000 + i,
+                            },
+                            timeout=2.0,
+                        )
+                    target_seq = nodes[2].last_seq
+                    self.assertTrue(
+                        wait_until(
+                            lambda ns=nodes, ds=delivered, seq=target_seq: all(
+                                n.last_seq == seq for n in ns
+                            )
+                            and all(len(d) == seq for d in ds),
+                            timeout=3.0,
+                        )
+                    )
+                    logs = [mc.entries_after(0) for mc in multicasts]
+                    self.assertEqual(logs[0], logs[2])
+                    self.assertEqual(logs[1], logs[2])
+                    self.assertEqual(delivered[0], delivered[2])
+                    self.assertEqual(delivered[1], delivered[2])
+
+                    for election in elections:
+                        election.stop()
+                    for mc in multicasts:
+                        mc.stop()
+                    for node in nodes:
+                        node.stop()
+
+    def test_fenced_peers_recover_if_candidate_crashes_after_log_sync(self):
+        with mock.patch.object(config, "HEARTBEAT_TIMEOUT", 20.0):
+            nodes, elections = self.start_cluster(["s0", "s1", "s2"], leader_index=0, election_no=1)
+            # s2 sends LOG_SYNC(2), fencing s0 and s1, then crashes before sending COORDINATOR(2).
+            orig_take = elections[2]._take_leadership
+
+            def crash_before_coordinator(*args, **kwargs):
+                elections[2].stop()
+                nodes[2].stop()
+
+            elections[2]._take_leadership = crash_before_coordinator
+            self.addCleanup(setattr, elections[2], "_take_leadership", orig_take)
+
+            elections[2].start_election()
+            self.assertTrue(
+                wait_until(
+                    lambda: nodes[0].leader_id == "s1"
+                    and nodes[1].leader_id == "s1"
+                    and nodes[0].election_no >= 3
+                    and nodes[1].election_no == nodes[0].election_no
+                    and set(nodes[1].members) == {"s0", "s1"},
+                    timeout=3.0,
+                )
+            )
+
+    def test_stale_log_sync_does_not_fence_higher_term_leader(self):
+        with mock.patch.object(config, "HEARTBEAT_TIMEOUT", 20.0):
+            nodes, elections = self.start_cluster(["s0", "s1", "s2"], leader_index=0, election_no=5)
+            # s2 fell behind at round 1 and triggers round 2 against the healthy round-5 cluster.
+            with nodes[2].lock:
+                nodes[2].election_no = 1
+                nodes[2].leader_id = "s0"
+
+            elections[2].start_election()
+            self.assertTrue(
+                wait_until(
+                    lambda: all(n.leader_id == "s0" and n.election_no == 5 for n in nodes),
+                    timeout=3.0,
+                )
+            )
 
 
 if __name__ == "__main__":
