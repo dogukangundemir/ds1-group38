@@ -1,7 +1,9 @@
+import queue
+import time
 import unittest
 from unittest import mock
 
-from bidnet import config
+from bidnet import config, discovery, messages
 from bidnet.discovery import Discovery
 from bidnet.node import Node
 
@@ -12,6 +14,9 @@ class DiscoveryTest(unittest.TestCase):
         patch = mock.patch.object(config, "DISCOVERY_PORT", 50900)
         patch.start()
         self.addCleanup(patch.stop)
+        faster = mock.patch.object(discovery, "ANNOUNCE_INTERVAL", 0.05)
+        faster.start()
+        self.addCleanup(faster.stop)
 
     def new_node(self, ops, role="server"):
         node = Node(role)
@@ -42,6 +47,71 @@ class DiscoveryTest(unittest.TestCase):
         self.assertTrue(discovery.find_group())
         self.assertEqual(client.leader_id, leader.id)
 
+    def wait_until(self, condition):
+        deadline = time.monotonic() + 2
+        while not condition() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(condition())
+
+    def test_every_server_gets_the_new_list(self):
+        nodes = []
+        for _ in range(3):
+            node, discovery = self.new_node([])
+            self.assertTrue(discovery.start_server())
+            nodes.append(node)
+        everyone = {node.id: node.address for node in nodes}
+        for node in nodes:  # the older servers get the list a moment later
+            self.wait_until(lambda: node.members == everyone)
+            self.assertEqual(node.view_ver, 2)
+
+    def test_client_is_not_added(self):
+        leader, first = self.new_node([])
+        first.start_server()
+        client, discovery = self.new_node([], role="client")
+        self.assertTrue(discovery.find_group())
+        self.assertEqual(list(leader.members), [leader.id])
+
+    def test_only_the_leader_adds_servers(self):
+        leader, first = self.new_node([])
+        first.start_server()
+        backup, second = self.new_node([])
+        second.start_server()
+        node, third = self.new_node([])
+        self.assertTrue(third.find_group())
+        node.leader_id = backup.id  # ask the wrong server
+        self.assertFalse(third.join())
+        self.assertNotIn(node.id, leader.members)
+
+    def new_group(self, size):
+        servers = []
+        for _ in range(size):
+            node, discovery = self.new_node([])
+            self.assertTrue(discovery.start_server())
+            servers.append((node, discovery))
+        for node, _ in servers:
+            self.wait_until(lambda: len(node.members) == size)
+        return servers
+
+    def test_server_that_leaves_is_removed_everywhere(self):
+        (leader, _), (backup, _), (leaving, discovery) = self.new_group(3)
+        discovery.leave()
+        leaving.stop()
+        for node in (leader, backup):
+            self.wait_until(lambda: leaving.id not in node.members)
+            self.assertEqual(len(node.members), 2)
+
+    def test_leader_can_remove_a_crashed_server(self):
+        (leader, first), (backup, _), (crashed, _) = self.new_group(3)
+        crashed.stop()
+        self.assertTrue(first.remove_member(crashed.id))
+        self.wait_until(lambda: crashed.id not in backup.members)
+        self.assertFalse(first.remove_member(crashed.id))  # already gone
+
+    def test_backup_cannot_remove_servers(self):
+        (leader, _), (backup, second) = self.new_group(2)
+        self.assertFalse(second.remove_member(leader.id))
+        self.assertIn(leader.id, backup.members)
+
     def test_copy_fails_if_leader_is_gone(self):
         leader, first = self.new_node([])
         first.start_server()
@@ -57,6 +127,29 @@ class DiscoveryTest(unittest.TestCase):
         self.assertTrue(second.find_group())
         leader.stop()
         self.assertFalse(second.find_group())
+
+    def test_only_the_leader_announces_itself(self):
+        client = Node("client")
+        heard = queue.Queue()
+        client.on(messages.LEADER_CHANGED, lambda message, _: heard.put(message))
+        self.addCleanup(client.stop)
+        client.start()
+        (leader, _), _backup = self.new_group(2)
+        for _ in range(5):
+            message = heard.get(timeout=2)
+            self.assertEqual(message["sender_id"], leader.id)
+            self.assertEqual(message["election_no"], 1)
+
+    def test_two_leaders_notice_each_other(self):
+        heard = queue.Queue()
+        for _ in range(2):  # both start a group of their own
+            node, search = self.new_node([])
+            search.on_other_leader = lambda other, _, me=node.id: heard.put((me, other))
+            node.leader_id, node.election_no = node.id, 1
+            search.start_announcing()
+        pairs = set()
+        while len(pairs) < 2:
+            pairs.add(heard.get(timeout=2))
 
 
 if __name__ == "__main__":
