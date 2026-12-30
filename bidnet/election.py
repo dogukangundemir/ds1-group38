@@ -517,12 +517,16 @@ class Election:
             return
         members = message.get("members")
         view_ver = message.get("view_ver")
+        election_no = message.get("election_no")
         if not isinstance(members, dict) or not _non_negative_int(view_ver):
+            return
+        if election_no is not None and not _positive_int(election_no):
             return
         with self._cond:
             if (
                 self._active
                 and message["sender_id"] == self.node.leader_id
+                and (election_no is None or election_no == self.node.election_no)
                 and view_ver > self.node.view_ver
             ):
                 self._update_members(members, view_ver)
@@ -590,8 +594,11 @@ class Election:
             self.node.view_ver += 1
             members = dict(self.node.members)
             view_ver = self.node.view_ver
+            election_no = self.node.election_no
 
-        leave = self.node.message(messages.LEAVE, members=members, view_ver=view_ver)
+        leave = self.node.message(
+            messages.LEAVE, members=members, view_ver=view_ver, election_no=election_no
+        )
         survivors = [
             (other_id, address)
             for other_id, address in members.items()
