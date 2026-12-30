@@ -112,6 +112,16 @@ class DiscoveryTest(unittest.TestCase):
         self.assertFalse(second.remove_member(leader.id))
         self.assertIn(leader.id, backup.members)
 
+    def test_new_leader_list_counts_even_with_a_known_number(self):
+        (old, _), (new, discovery), (backup, _) = self.new_group(3)
+        backup.view_ver += 1  # the old leader's last list reached only this one
+        old.stop()
+        for node in (new, backup):  # election done by hand
+            with node.lock:
+                node.leader_id, node.election_no = new.id, 2
+        self.assertTrue(discovery.remove_member(old.id))
+        self.wait_until(lambda: old.id not in backup.members)
+
     def test_copy_fails_if_leader_is_gone(self):
         leader, first = self.new_node([])
         first.start_server()
