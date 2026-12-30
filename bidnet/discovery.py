@@ -28,6 +28,7 @@ class Discovery:
         self.get_state = get_state
         self.set_state = set_state
         self._welcomed = threading.Event()
+        self._list_election_no = 0  # election in which `members` was made
         node.on(messages.HELLO, self._on_hello)
         node.on(messages.WELCOME, self._on_welcome)
         node.on(messages.STATE_SYNC, self._on_state_sync)
@@ -136,9 +137,10 @@ class Discovery:
                 return False
             del node.members[server_id]
             node.view_ver += 1
+            self._list_election_no = node.election_no
             update = node.message(
                 messages.LEAVE, members=dict(node.members),
-                view_ver=node.view_ver)
+                view_ver=node.view_ver, election_no=node.election_no)
         for other_id, address in update["members"].items():
             if other_id != node.id:
                 node.send_tcp(address, update)
@@ -165,9 +167,10 @@ class Discovery:
                 return
             node.members[new_id] = (message["ip"], message["port"])
             node.view_ver += 1
+            self._list_election_no = node.election_no
             update = node.message(
                 messages.JOIN, members=dict(node.members),
-                view_ver=node.view_ver)
+                view_ver=node.view_ver, election_no=node.election_no)
         connection.send(update)
         # tell the other servers, outside the lock because TCP can be slow
         for server_id, address in update["members"].items():
@@ -177,10 +180,13 @@ class Discovery:
     def _use_list(self, message):
         """Replace the server list, if it is from the leader and newer."""
         node = self.node
+        # a newer election wins, then the higher list number
+        version = (message["election_no"], message["view_ver"])
         with node.lock:
             if (message["sender_id"] != node.leader_id
-                    or message["view_ver"] <= node.view_ver):
+                    or version <= (self._list_election_no, node.view_ver)):
                 return
+            self._list_election_no = message["election_no"]
             node.members.clear()
             for server_id, address in message["members"].items():
                 node.members[server_id] = tuple(address)
@@ -211,6 +217,7 @@ class Discovery:
             node.view_ver = message["view_ver"]
             node.leader_id = message["leader_id"]
             node.election_no = message["election_no"]
+            self._list_election_no = message["election_no"]
             self._welcomed.set()
 
 
