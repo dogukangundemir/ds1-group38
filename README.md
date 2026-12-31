@@ -34,7 +34,7 @@ Client-server model with a replicated server group: one **leader** (auctioneer a
 | Dynamic discovery | UDP broadcast `HELLO(role, id, ip, port)` (self-broadcasts ignored), unicast `WELCOME` with group view, view version, leader, `election_no`, and `last_seq`; new servers run `STATE_SYNC` before joining (`JOIN`) as backups; periodic leader `LEADER_CHANGED` UDP broadcasts let clients reconnect and catch concurrent startups; `LEAVE` on exit | TBD |
 | Voting (leader election) | Bully algorithm over TCP using auto-generated UUIDs, triggered only on initial startup, concurrent dual-leader conflict, or leader failure (a healthy working leader is never replaced when a higher-ID server joins); each election increments `election_no` so messages from stale leaders or abandoned elections are ignored; new leader reconciles missing log entries, restarts local monotonic auction timers, and broadcasts `LEADER_CHANGED` over UDP | Mahdi Saadatbakht |
 | Fault tolerance | Tolerates crash faults (leader, backup, client) and omission faults; star UDP heartbeats (`Leader ↔ Backups`) carry `(id, election_no, last_seq)` every 1 s (4 s timeout: leader removes crashed backups and updates `view_ver` via `LEAVE`; backups trigger Bully election on leader timeout); majority commit is `floor(N/2) + 1` of active servers (including leader); clients reconnect via `LEADER_CHANGED`/discovery, fetch a snapshot, and retry unacknowledged requests | Mahdi Saadatbakht |
-| Reliable ordered multicast | Sequencer-based total order over UDP IP multicast (`239.x.x.x`, `IP_ADD_MEMBERSHIP`, `IP_MULTICAST_TTL=1`; leader as sequencer); replicates `CREATE_AUCTION`, `PLACE_BID`, and `CLOSE_AUCTION` as `DATA(election_no, seq, op)`; backups hold out-of-order messages in a hold-back queue and send unicast UDP `NACK` for gaps (also triggered by leader heartbeat `last_seq`) and unicast `ACK` on delivery; leader retries unacknowledged `DATA` on timeout and treats backup heartbeat `last_seq` as cumulative `ACK`; duplicates dropped by `(client_id, req_id)` | TBD |
+| Reliable ordered multicast | Sequencer-based total order over UDP IP multicast (`239.x.x.x`, `IP_ADD_MEMBERSHIP`, `IP_MULTICAST_TTL=1`; leader as sequencer); replicates `CREATE_AUCTION`, `PLACE_BID`, and `CLOSE_AUCTION` as `DATA(election_no, seq, op)`; backups hold out-of-order messages in a hold-back queue and send unicast UDP `NACK` for gaps (also triggered by leader heartbeat `last_seq`) and unicast `ACK` on delivery; leader retries unacknowledged `DATA` on timeout and treats backup heartbeat `last_seq` as cumulative `ACK`; duplicates dropped by `(client_id, req_id)` | Ahmet Dogukan Gündemir |
 | Auction logic and client | Items, bids, local monotonic duration timers, explicit replicated `CLOSE_AUCTION` (avoids clock skew), console/GUI client | Hazal Kantar |
 
 Details are in the [updated project form](docs/updated-project-form.pdf) (see also the [preliminary project form](docs/preliminary-project-form.pdf)).
@@ -71,8 +71,18 @@ Python 3.10 or newer, no other packages needed.
 | `bidnet/auction_server.py` | `AuctionServer`: leader answers clients, replicates their requests with `ReliableMulticast`, closes expired auctions and sends live updates |
 | `bidnet/client.py` | `AuctionClient`: finds the leader, reconnects after a leader change and retries requests |
 | `bidnet/console.py` | Console commands for sellers and bidders |
+| `bidnet/server.py` | `Server`: connects all parts to the server program |
 
 Each part creates its own file in `bidnet/`, registers its handlers with `node.on(type, handler)` and sends with `node.send_udp`, `node.broadcast`, `node.multicast`, `node.send_tcp` or `node.request`. To test a part alone, create nodes and set `members`, `leader_id` and `election_no` by hand.
+
+Run BidNet: start each server and each client in its own terminal, on one or several machines in the same network. They find each other.
+
+```bash
+python -m bidnet.server
+python -m bidnet.console ada
+```
+
+A server prints the current leader, the group and every operation in its order. Stop it with Ctrl+C to leave the group, or kill the leader to see a new election. `--drop-rate 0.3` loses 30% of the `DATA` messages on purpose.
 
 Run the tests:
 
